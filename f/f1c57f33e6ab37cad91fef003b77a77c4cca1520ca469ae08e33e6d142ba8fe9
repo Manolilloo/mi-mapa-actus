@@ -1,0 +1,112 @@
+'use strict';
+/** Convierte los pasos de OSRM en carteles: salida, carreteras con su color, pueblos, carriles y una frase para la voz. */
+const Signs = (() => {
+  const ROAD = /^(?:[A-Z]{1,3}|[A-Z]{1,2}-[A-Z]{1,2})[- ]?\d{1,4}[a-z]?$/i;
+  const split = s => (s || '').split(/[;,]/).map(x => x.trim()).filter(Boolean);
+  const isRoad = s => ROAD.test(s);
+
+  /** Colores de los carteles españoles. */
+  function color(ref) {
+    const m = /^([A-Z-]+?)[- ]?(\d+)/i.exec(ref) || [];
+    const letters = (m[1] || '').toUpperCase(), n = m[2] || '';
+    if (letters === 'E') return 'eu';
+    if (letters === 'N') return 'nat';
+    if (letters === 'AP' || n.length <= 2) return 'way';
+    if (n.length >= 4 || letters === 'HU') return 'local';
+    return letters === 'A' && n[0] === '4' ? 'area' : 'region';
+  }
+
+  /** "E-1, A-49: Huelva, Mérida" -> carreteras y pueblos. */
+  function board(text) {
+    const cut = (text || '').indexOf(': ');
+    const all = split(cut < 0 ? text : text.slice(0, cut)), after = cut < 0 ? [] : split(text.slice(cut + 2));
+    const refs = all.filter(isRoad), to = [...all.filter(x => !isRoad(x)), ...after.filter(x => !isRoad(x))];
+    return { refs: [...refs, ...after.filter(isRoad)], to };
+  }
+
+  // Las europeas solo hacen bulto si ya sale la española.
+  const useful = refs => {
+    const own = [...new Set(refs)].filter(r => !/^E[- ]?\d/i.test(r));
+    return (own.length ? own : refs).slice(0, 3);
+  };
+
+  const spoken = ref => `la ${ref.replace(/-/g, ' ')}`;
+  /** Cómo llamar a una vía: las carreteras por su número y las calles por su nombre. */
+  function roadOf(s) {
+    const ref = split(s.ref)[0] || '';
+    if (ref && (!s.name || /^(carretera|autov[ií]a|autopista|circunvalaci[oó]n|variante)/i.test(s.name))) return { ref, name: s.name || '', say: spoken(ref) };
+    return { ref, name: s.name || '', say: s.name || '' };
+  }
+
+  const TURN = {
+    left: 'Gira a la izquierda', right: 'Gira a la derecha', 'slight left': 'Ve hacia la izquierda', 'slight right': 'Ve hacia la derecha',
+    'sharp left': 'Gira del todo a la izquierda', 'sharp right': 'Gira del todo a la derecha', straight: 'Sigue recto', uturn: 'Da la vuelta',
+  };
+
+  /** Una salida sin cartel: a qué carretera acaba llevando. */
+  function ahead(list, i) {
+    const from = (list[i - 1] || {}).ref || '';
+    if (!['off ramp', 'on ramp', 'fork'].includes(list[i].maneuver.type)) return null;
+    let far = list[i].distance;
+    for (let j = i + 1; j < list.length && far < 2500; far += list[j].distance, j++) {
+      if (!['merge', 'fork', 'on ramp', 'new name'].includes(list[j].maneuver.type)) return null;
+      if (list[j].ref && list[j].ref !== from) return list[j];
+    }
+    return null;
+  }
+
+  function read(s, merge, before) {
+    const m = s.maneuver, side = /left/.test(m.modifier || '') ? 'izquierda' : 'derecha';
+    const b = board(s.destinations), road = roadOf(s), next = merge ? roadOf(merge) : null;
+    let refs = useful(b.refs);
+    const ramp = m.type === 'off ramp' || m.type === 'on ramp';
+    // Al salir de una vía, su propio número no dice nada.
+    if (!refs.length && !(ramp && before && before.ref === s.ref)) refs = useful(split(s.ref));
+    if (!refs.length && next && next.ref) refs = [next.ref];
+    const to = b.to.slice(0, 4);
+    const exit = ramp ? split(s.exits)[0] || '' : '';
+    const round = m.type === 'roundabout' || m.type === 'rotary';
+    const street = road.name && road.say === road.name ? road.name : '';
+
+    let act;
+    if (m.type === 'depart') act = 'Empieza';
+    else if (m.type === 'arrive') act = 'Has llegado';
+    else if (round) act = m.exit ? `En la rotonda, ${m.exit}.ª salida` : 'Entra en la rotonda';
+    else if (m.type === 'off ramp') act = exit ? 'Toma la salida' : `Sal por la ${side}`;
+    else if (m.type === 'on ramp') act = 'Incorpórate';
+    else if (m.type === 'merge') act = 'Incorpórate';
+    else if (m.type === 'fork') act = m.modifier === 'straight' ? 'Sigue recto' : `Mantente a la ${side}`;
+    else act = TURN[m.modifier] || 'Continúa';
+
+    let say = act;
+    if (round && m.exit) say = `En la rotonda, toma la ${['primera', 'segunda', 'tercera', 'cuarta', 'quinta', 'sexta', 'séptima', 'octava'][m.exit - 1] || `${m.exit}.ª`} salida`;
+    if (exit) say = `Toma la salida ${exit}${side === 'izquierda' ? ' por la izquierda' : ''}`;
+    if (m.type !== 'arrive') {
+      const ref = refs[0] ? spoken(refs[0]) : '';
+      if (to.length) say += `${ref && ramp ? `, por ${ref},` : ''} hacia ${to.slice(0, 2).join(' y ')}`;
+      else if (street) say += /^Incorp/.test(act) ? ` a ${street}` : ` por ${street}`;
+      else if (ref) say += /^Incorp/.test(act) ? ` a ${ref}` : ramp ? ` hacia ${ref}` : ` por ${ref}`;
+    }
+    const lanes = ((s.intersections || [])[0] || {}).lanes;
+    return {
+      act, say, exit, refs, to, street: to.length ? '' : street, road: { ref: road.ref, name: road.name, say: road.say },
+      ...(round ? { round: m.exit || 0 } : {}),
+      ...(lanes && lanes.some(l => l.valid) && lanes.some(l => !l.valid) ? { lanes: lanes.map(l => [l.valid ? 1 : 0, (l.indications || [])[0] || 'straight']) } : {}),
+    };
+  }
+
+  /** ¿Hay que decir este paso, o la carretera te lleva sola? */
+  function needed(s, before) {
+    const m = s.maneuver, entry = ((s.intersections || [])[0] || {}).entry || [];
+    if (m.type === 'depart' || m.type === 'arrive' || m.modifier === 'uturn') return true;
+    if (/^exit /.test(m.type) || m.type === 'new name' || m.type === 'notification') return false;
+    const only = entry.length > 0 && entry.filter(Boolean).length === 1;
+    if (only && ['turn', 'continue', 'merge'].includes(m.type)) return false; // No hay otro sitio por donde ir.
+    if (m.modifier === 'straight' && ['turn', 'continue'].includes(m.type)) return false;
+    const same = before && s.name && s.name === before.name && (s.ref || '') === (before.ref || '');
+    return !(same && m.type === 'continue' && /slight/.test(m.modifier || ''));
+  }
+
+  const chip = ref => `<span class="road ${color(ref)}">${ref.replace(/[<>&"]/g, '')}</span>`;
+  return { read, ahead, needed, chip, roadOf, board, color };
+})();
