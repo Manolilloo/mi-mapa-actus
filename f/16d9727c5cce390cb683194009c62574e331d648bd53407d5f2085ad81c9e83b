@@ -1,0 +1,71 @@
+'use strict';
+/* Tema de costa y neón: ciudad azul polvo, agua turquesa y atardecer rosa. Diseño, iconos y marcadores propios; letra Outfit (OFL). */
+const COSTA = {
+  light: {
+    land: '#8fb09a', city: '#b3b9c2', yard: '#a9b1bb', wood: '#7a9c7c', grass: '#93b18a', sand: '#f0dca4', water: '#2f9fbe', shore: '#7fd0dd', building: '#9fb0d3', building3d: '#b4c5e8', building2: '#93a8d4',
+    minor: '#d5d5e1', mid: '#dedee9', major: '#e6e4ee', motorway: '#efe3bd', stripe: '#cbb684', casing: '#9aa3b1', path: '#c9c3cf', rail: '#8390b5',
+    text: '#ffffff', soft: '#eef0fa', nature: '#eafff0', sea: '#dffbff', halo: '#3a3f5c', border: '#ff8fb6', shadow: '#4f7263', light: '#c4dcc4',
+    route: '#12cdbb', routeEdge: '#ffffff', routeAlt: '#7d87a8',
+  },
+  dark: {
+    land: '#123f42', city: '#20223f', yard: '#262847', wood: '#0e3639', grass: '#17494a', sand: '#6b5a63', water: '#2f2d72', shore: '#6a4fb0', building: '#3b4766', building3d: '#56628a', building2: '#4a6a96',
+    minor: '#676987', mid: '#737594', major: '#807f9e', motorway: '#b39d86', stripe: '#7d6b6a', casing: '#191a33', path: '#4e5072', rail: '#575f8c',
+    text: '#ffffff', soft: '#c9c8ea', nature: '#a5efcf', sea: '#b9b2ff', halo: '#14142b', border: '#ff6fa8', shadow: '#071d22', light: '#2b6a68',
+    route: '#1fe6d2', routeEdge: '#ff4f9a', routeAlt: '#6a6c98',
+  },
+};
+
+const costaStyle = dark => {
+  const s = cozyStyle(dark, COSTA, 'outfit');
+  s.light = { anchor: 'viewport', position: [1.3, 215, 35], intensity: dark ? .22 : .28, color: dark ? '#f4efff' : '#fffaf4' };
+  return s;
+};
+
+const COSTA_CAMERA = '<svg xmlns="http://www.w3.org/2000/svg" class="cam" viewBox="0 0 64 64" width="64" height="64" fill="none" stroke-linecap="round" stroke-linejoin="round"><defs><linearGradient id="atardecer" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#ff4f9a"/><stop offset="1" stop-color="#ffa24d"/></linearGradient></defs><rect x="4" y="4" width="56" height="56" rx="19" fill="#1a1733" stroke="url(#atardecer)" stroke-width="5"/><path d="M15 25a4 4 0 0 1 4-4h22a4 4 0 0 1 4 4v11a4 4 0 0 1-4 4H19a4 4 0 0 1-4-4zM30 40v10M23 50h14" fill="#fff" stroke="#fff" stroke-width="3"/><circle cx="34" cy="30.500" r="6.500" fill="#1a1733"/><circle cx="34" cy="30.500" r="3.200" fill="#22e3d0"/><path d="M49.500 25l4-2.500M50.500 30.500h4.500M49.500 36l4 2.500" stroke="#22e3d0" stroke-width="2.600"/></svg>';
+
+/** Las imágenes que cada tema mete en el mapa: la placa de la velocidad y la cámara del radar. */
+function themeImages(map, svg, plate) {
+  const add = (id, w, h, ratio, fn) => {
+    const canvas = document.createElement('canvas');
+    canvas.width = w; canvas.height = h;
+    const x = canvas.getContext('2d');
+    fn(x);
+    if (map.hasImage(id)) map.removeImage(id);
+    map.addImage(id, x.getImageData(0, 0, w, h), { pixelRatio: ratio });
+  };
+  add('plate', 40, 40, 2, plate);
+  const camera = new Image();
+  camera.onload = () => {
+    if (map.getSource('radars') && theme().camera === svg) add('camera', 160, 160, 160 / 38, x => x.drawImage(camera, 0, 0, 160, 160));
+  };
+  camera.src = `data:image/svg+xml,${encodeURIComponent(svg.replace('width="64" height="64"', 'width="160" height="160"'))}`;
+}
+
+const costaImages = map => themeImages(map, COSTA_CAMERA, x => {
+  x.fillStyle = '#fff'; x.strokeStyle = '#ff4f7f'; x.lineWidth = 5;
+  x.beginPath(); x.roundRect(3, 3, 34, 34, 9); x.fill(); x.stroke();
+});
+
+/** Todo lo que cambia de un tema a otro. Un tema nuevo es una entrada más aquí. */
+const THEMES = {
+  normal: {
+    name: 'Normal', css: '', style: d => cozyStyle(d), colors: COZY, marker: 'dot',
+    markers: { dot: { name: 'Flecha', up: ['flecha-3d.webp', 1] } },
+  },
+  oeste: {
+    name: 'Salvaje Oeste', css: 'oeste', style: d => oesteStyle(d), colors: OESTE, images: oesteImages, camera: CAMERA_SVG, plate: ['bevan', 14, '#33251a'], marker: 'coach',
+    markers: {
+      coach: { name: 'Carruaje', up: ['carruaje-3d.webp', 4], flat: ['carruaje.webp', 4], big: true },
+      compass: { name: 'Brújula', up: ['brujula-3d.webp', 1], svg: ARROWS.compass },
+      ink: { name: 'Punta de tinta', up: ['tinta-3d.webp', 1], svg: ARROWS.ink },
+    },
+  },
+  costa: {
+    name: 'Costa neón', css: 'costa', style: costaStyle, colors: COSTA, images: costaImages, camera: COSTA_CAMERA, plate: ['outfit700', 13, '#1a1733'], marker: 'convertible',
+    markers: {
+      convertible: { name: 'Descapotable', up: ['descapotable-bajo.webp', 1], flat: ['descapotable-alto.webp', 1], mid: true },
+      boat: { name: 'Lancha', up: ['lancha-bajo.webp', 1], flat: ['lancha-alto.webp', 1], mid: true },
+      neon: { name: 'Flecha de neón', up: ['neon-bajo.webp', 1], flat: ['neon-alto.webp', 1] },
+    },
+  },
+};
