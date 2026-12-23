@@ -1,0 +1,89 @@
+'use strict';
+/* Mapa normal: tonos cálidos y suaves, con pocos elementos para que respire. */
+const COZY = {
+  light: {
+    land: '#f6f1e7', wood: '#d5e2c1', grass: '#e0e9cd', sand: '#f3e6c4', water: '#a8d0d8', shore: '#8fbcc6', building: '#eae1d2', building3d: '#e6dac6',
+    minor: '#ffffff', mid: '#fffdf6', major: '#fbdca2', motorway: '#f6c479', casing: '#ddd1bc', path: '#cdbfa6', rail: '#c3b8a6',
+    text: '#4b4438', soft: '#857a68', nature: '#5f7f58', sea: '#4f8794', halo: '#fbf8f1', border: '#b9a98e', shadow: '#8a7a5c', light: '#fffdf5',
+    route: '#3b6fd8', routeEdge: '#ffffff', routeAlt: '#a3b1cc',
+  },
+  dark: {
+    land: '#22282c', wood: '#25352f', grass: '#28362f', sand: '#36342c', water: '#16323d', shore: '#21485a', building: '#2c3338', building3d: '#39424a',
+    minor: '#3a434a', mid: '#46515a', major: '#7a6540', motorway: '#94763f', casing: '#1a1f22', path: '#4a5157', rail: '#565d63',
+    text: '#e9e2d3', soft: '#a9a393', nature: '#8db38a', sea: '#79b0bf', halo: '#1c2124', border: '#6e6654', shadow: '#0c0f11', light: '#4b565c',
+    route: '#7aa5ff', routeEdge: '#14213f', routeAlt: '#5f6b85',
+  },
+};
+const DEM = { type: 'raster-dem', tiles: ['https://tiles.mapterhorn.com/{z}/{x}/{y}.webp'], tileSize: 512, maxzoom: 12, encoding: 'terrarium', attribution: '<a href="https://mapterhorn.com/attribution">© Mapterhorn</a>' };
+
+/** Edificios con altura. Solo se ven con el mapa inclinado. */
+const tall = (color, opacity) => ({
+  id: 'tall', type: 'fill-extrusion', source: 'omt', 'source-layer': 'building', minzoom: 14, layout: { visibility: 'none' },
+  filter: ['!=', ['get', 'hide_3d'], true],
+  paint: {
+    'fill-extrusion-color': color, 'fill-extrusion-opacity': opacity,
+    'fill-extrusion-height': ['interpolate', ['linear'], ['zoom'], 14, 0, 15, ['coalesce', ['get', 'render_height'], 6]],
+    'fill-extrusion-base': ['coalesce', ['get', 'render_min_height'], 0],
+  },
+});
+
+function cozyStyle(dark) {
+  const c = COZY[dark ? 'dark' : 'light'];
+  const name = ['coalesce', ['get', 'name:es'], ['get', 'name']];
+  const is = (...v) => ['match', ['get', 'class'], v, true, false];
+  const layer = (id, type, from, extra) => ({ id, type, source: 'omt', 'source-layer': from, ...extra });
+  const w = (a, b, d) => ['interpolate', ['exponential', 1.6], ['zoom'], 6, a * .5, 10, a, 14, b, 18, d];
+  const line = ['==', ['geometry-type'], 'LineString'];
+  const roads = [];
+  const road = (id, classes, color, a, b, d, minzoom, edge) => {
+    const filter = ['all', is(...classes), line, ['!=', ['get', 'brunnel'], 'tunnel']];
+    const layout = { 'line-cap': 'round', 'line-join': 'round' };
+    if (edge) roads.unshift(layer(`${id}-edge`, 'line', 'transportation', { minzoom: Math.max(minzoom, 11), filter, layout, paint: { 'line-color': c.casing, 'line-width': w(a + .6, b + 1.6, d + 3) } }));
+    roads.push(layer(id, 'line', 'transportation', { minzoom, filter, layout, paint: { 'line-color': color, 'line-width': w(a, b, d) } }));
+  };
+  road('minor', ['minor', 'service', 'street', 'street_limited', 'busway'], c.minor, .3, 2.6, 18, 12, true);
+  road('mid', ['secondary', 'tertiary'], c.mid, 1, 4.2, 24, 8, true);
+  road('major', ['primary', 'trunk'], c.major, 1.6, 5.5, 30, 6, true);
+  road('motorway', ['motorway'], c.motorway, 2, 6, 32, 5, true);
+  const label = (id, from, size, extra = {}, minzoom = 0, maxzoom = 24) => layer(id, 'symbol', from, {
+    minzoom, maxzoom, ...(extra.filter ? { filter: extra.filter } : {}),
+    layout: { 'text-field': name, 'text-font': [extra.font || 'nunito700'], 'text-size': size, 'text-max-width': 8, 'text-padding': 8, ...extra.layout },
+    paint: { 'text-color': extra.color || c.text, 'text-halo-color': c.halo, 'text-halo-width': 1.7, 'text-halo-blur': .4 },
+  });
+  const grow = (a, b, x, y) => ['interpolate', ['linear'], ['zoom'], a, x, b, y];
+  return {
+    version: 8,
+    glyphs: `${location.origin}/fonts/{fontstack}-{range}.pbf`,
+    light: { anchor: 'viewport', intensity: dark ? .25 : .32, color: dark ? '#cfe0ff' : '#fff3dc' },
+    sources: { omt: { type: 'vector', url: 'https://tiles.openfreemap.org/planet' }, dem: DEM, terrain: DEM },
+    layers: [
+      { id: 'land', type: 'background', paint: { 'background-color': c.land } },
+      layer('wood', 'fill', 'landcover', { filter: is('wood'), paint: { 'fill-color': c.wood } }),
+      layer('grass', 'fill', 'landcover', { filter: is('grass'), paint: { 'fill-color': c.grass } }),
+      layer('sand', 'fill', 'landcover', { filter: is('sand'), paint: { 'fill-color': c.sand } }),
+      { id: 'hills', type: 'hillshade', source: 'dem', maxzoom: 15, paint: { 'hillshade-shadow-color': c.shadow, 'hillshade-highlight-color': c.light, 'hillshade-accent-color': c.shadow, 'hillshade-exaggeration': ['interpolate', ['linear'], ['zoom'], 6, .3, 12, .22, 15, 0] } },
+      layer('water', 'fill', 'water', { filter: ['!=', ['get', 'brunnel'], 'tunnel'], paint: { 'fill-color': c.water } }),
+      layer('shore', 'line', 'water', { minzoom: 10, filter: ['!=', ['get', 'brunnel'], 'tunnel'], paint: { 'line-color': c.shore, 'line-width': 1 } }),
+      layer('stream', 'line', 'waterway', { minzoom: 9, filter: ['!=', ['get', 'brunnel'], 'tunnel'], layout: { 'line-cap': 'round' }, paint: { 'line-color': c.water, 'line-width': grow(9, 16, .8, 4) } }),
+      layer('building', 'fill', 'building', { minzoom: 13.5, paint: { 'fill-color': c.building } }),
+      layer('tunnel', 'line', 'transportation', { minzoom: 10, filter: ['all', is('motorway', 'trunk', 'primary', 'secondary', 'tertiary'), ['==', ['get', 'brunnel'], 'tunnel']], paint: { 'line-color': c.casing, 'line-width': w(1, 3.5, 20), 'line-dasharray': [1.4, .8] } }),
+      layer('path', 'line', 'transportation', { minzoom: 14, filter: is('path', 'pedestrian', 'track'), layout: { 'line-cap': 'round' }, paint: { 'line-color': c.path, 'line-width': w(.3, 1, 4), 'line-dasharray': [.2, 2] } }),
+      layer('rail', 'line', 'transportation', { minzoom: 10, filter: is('rail'), paint: { 'line-color': c.rail, 'line-width': w(.6, 1.2, 4) } }),
+      ...roads,
+      layer('border', 'line', 'boundary', { filter: ['all', ['<=', ['get', 'admin_level'], 4], ['!=', ['get', 'maritime'], 1]], paint: { 'line-color': c.border, 'line-width': ['match', ['get', 'admin_level'], 2, 1.6, .9], 'line-dasharray': [4, 2], 'line-opacity': .7 } }),
+      tall(c.building3d, .92),
+      label('n-water', 'water_name', 13, { font: 'nunito500', color: c.sea, layout: { 'text-letter-spacing': .1 } }, 7),
+      label('n-stream', 'waterway', 12, { font: 'nunito500', color: c.sea, layout: { 'symbol-placement': 'line' } }, 13),
+      label('n-peak', 'mountain_peak', 12, { color: c.nature, font: 'nunito500' }, 11),
+      label('n-street', 'transportation_name', grow(13, 17, 11, 14.5), { font: 'nunito500', filter: is('primary', 'secondary', 'tertiary', 'trunk', 'minor'), layout: { 'symbol-placement': 'line', 'symbol-spacing': 360 } }, 13.5),
+      label('n-road', 'transportation_name', 10.5, { filter: ['all', is('motorway', 'trunk', 'primary'), ['has', 'ref']], layout: { 'text-field': ['get', 'ref'], 'symbol-placement': 'line', 'text-rotation-alignment': 'viewport', 'symbol-spacing': 420 } }, 8),
+      label('n-poi', 'poi', 11.5, { font: 'nunito500', color: c.nature, filter: ['<=', ['get', 'rank'], 5] }, 15.5),
+      label('n-other', 'place', 12, { font: 'nunito500', color: c.soft, filter: ['!', is('city', 'town', 'village', 'country', 'continent', 'state')] }, 13),
+      label('n-village', 'place', grow(9, 14, 11, 15), { font: 'nunito500', filter: is('village') }, 9.5),
+      label('n-town', 'place', grow(7, 13, 11.5, 18), { filter: is('town') }, 7),
+      label('n-city', 'place', grow(4, 12, 12, 24), { filter: is('city') }, 4),
+      label('n-state', 'place', 13, { font: 'nunito500', color: c.soft, filter: is('state'), layout: { 'text-letter-spacing': .2 } }, 5, 8),
+      label('n-country', 'place', 16, { filter: is('country'), layout: { 'text-letter-spacing': .12 } }, 0, 7),
+    ],
+  };
+}

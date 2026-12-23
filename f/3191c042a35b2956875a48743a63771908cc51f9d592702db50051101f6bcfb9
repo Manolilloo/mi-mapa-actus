@@ -1,0 +1,165 @@
+'use strict';
+/* Tema del Oeste: un mapa de época dibujado sobre las calles reales. Diseño propio, con fuentes libres (OFL). */
+const OESTE = {
+  light: {
+    paper: '#dcc096', ink: '#3f3227', halo: '#dcc096', building: '#bb9f75', park: '#d0ba86', wood: '#cdb380', water: '#8f9782',
+    major: '#a0845c', mid: '#aa8e66', minor: '#b0946b', rail: '#7d674a', contour: '#b2966d', tree: '#a08a59',
+    route: '#a3180f', routeEdge: '#ecd8b0', routeAlt: '#8a7350', grain: 44,
+  },
+  dark: {
+    paper: '#30261b', ink: '#dcc49a', halo: '#30261b', building: '#4a3a28', park: '#383220', wood: '#352e1f', water: '#1f2a2a',
+    major: '#75603f', mid: '#665236', minor: '#5c4931', rail: '#8f7a55', contour: '#6a5439', tree: '#7d6b45',
+    route: '#e2583f', routeEdge: '#1c130c', routeAlt: '#8d7650', grain: 20,
+  },
+};
+
+const demSource = new mlcontour.DemSource({
+  url: 'https://tiles.mapterhorn.com/{z}/{x}/{y}.webp', encoding: 'terrarium', maxzoom: 12, worker: true,
+});
+demSource.setupMaplibre(maplibregl);
+
+function oesteStyle(dark) {
+  const c = OESTE[dark ? 'dark' : 'light'];
+  const src = { source: 'omt' };
+  const width = (z10, z14, z18) => ['interpolate', ['exponential', 1.6], ['zoom'], 6, z10 * .4, 10, z10, 14, z14, 18, z18];
+  const road = (id, classes, color, w, minzoom = 5) => ({
+    id, type: 'line', ...src, 'source-layer': 'transportation', minzoom,
+    filter: ['all', ['match', ['get', 'class'], classes, true, false], ['!=', ['get', 'brunnel'], 'tunnel'], ['==', ['geometry-type'], 'LineString']],
+    layout: { 'line-cap': 'round', 'line-join': 'round' },
+    paint: { 'line-color': color, 'line-width': w },
+  });
+  const name = ['coalesce', ['get', 'name:es'], ['get', 'name']];
+  const label = (id, layer, font, size, extra = {}, minzoom = 0) => ({
+    id, type: 'symbol', ...src, 'source-layer': layer, minzoom, ...(extra.filter ? { filter: extra.filter } : {}),
+    layout: { 'text-field': name, 'text-font': [font], 'text-size': size, 'text-max-width': 8, 'text-padding': 6, ...extra.layout },
+    paint: { 'text-color': c.ink, 'text-halo-color': c.halo, 'text-halo-width': 1.6, 'text-halo-blur': .6, ...extra.paint },
+  });
+  const is = (...v) => ['match', ['get', 'class'], v, true, false];
+  return {
+    version: 8,
+    glyphs: `${location.origin}/fonts/{fontstack}-{range}.pbf`,
+    sources: {
+      omt: { type: 'vector', url: 'https://tiles.openfreemap.org/planet' },
+      contours: {
+        type: 'vector', maxzoom: 15,
+        tiles: [demSource.contourProtocolUrl({
+          thresholds: { 10: [200, 1000], 11: [100, 500], 12: [50, 250], 14: [20, 100], 15: [10, 50] },
+          contourLayer: 'contours', elevationKey: 'ele', levelKey: 'level', overzoom: 1,
+        })],
+        attribution: '<a href="https://mapterhorn.com/attribution">© Mapterhorn</a>',
+      },
+      terrain: DEM,
+    },
+    light: { anchor: 'viewport', intensity: .35, color: dark ? '#ffd9a0' : '#fff1d6' },
+    layers: [
+      { id: 'paper', type: 'background', paint: { 'background-color': c.paper } },
+      { id: 'wood', type: 'fill', ...src, 'source-layer': 'landcover', filter: is('wood'), paint: { 'fill-color': c.wood } },
+      { id: 'park', type: 'fill', ...src, 'source-layer': 'landcover', filter: is('grass'), minzoom: 11, paint: { 'fill-color': c.park } },
+      { id: 'trees', type: 'fill', ...src, 'source-layer': 'landcover', filter: is('wood'), minzoom: 13, paint: { 'fill-pattern': 'trees', 'fill-opacity': .8 } },
+      { id: 'contour', type: 'line', source: 'contours', 'source-layer': 'contours', minzoom: 10,
+        paint: { 'line-color': c.contour, 'line-width': ['match', ['get', 'level'], 1, 1.6, .9], 'line-opacity': ['interpolate', ['linear'], ['zoom'], 10, .5, 13, 1] } },
+      { id: 'water', type: 'fill', ...src, 'source-layer': 'water', filter: ['!=', ['get', 'brunnel'], 'tunnel'], paint: { 'fill-color': c.water } },
+      { id: 'waves', type: 'fill', ...src, 'source-layer': 'water', minzoom: 12, filter: ['!=', ['get', 'brunnel'], 'tunnel'], paint: { 'fill-pattern': 'waves', 'fill-opacity': .45 } },
+      { id: 'shore', type: 'line', ...src, 'source-layer': 'water', minzoom: 9, filter: ['!=', ['get', 'brunnel'], 'tunnel'], paint: { 'line-color': c.ink, 'line-width': 1, 'line-opacity': .4 } },
+      { id: 'stream', type: 'line', ...src, 'source-layer': 'waterway', minzoom: 10, filter: ['!=', ['get', 'brunnel'], 'tunnel'],
+        layout: { 'line-cap': 'round' }, paint: { 'line-color': c.water, 'line-width': ['interpolate', ['linear'], ['zoom'], 10, .8, 16, 4] } },
+      { id: 'building', type: 'fill', ...src, 'source-layer': 'building', minzoom: 13.5, paint: { 'fill-color': c.building } },
+      { ...road('tunnel', ['motorway', 'trunk', 'primary', 'secondary', 'tertiary'], c.minor, width(.8, 3, 18), 10),
+        filter: ['all', is('motorway', 'trunk', 'primary', 'secondary', 'tertiary'), ['==', ['get', 'brunnel'], 'tunnel']],
+        layout: {}, paint: { 'line-color': c.minor, 'line-width': width(.8, 3, 18), 'line-dasharray': [1.2, .8] } },
+      { ...road('path', ['path', 'pedestrian', 'track'], c.minor, width(.3, 1, 5), 13),
+        layout: {}, paint: { 'line-color': c.minor, 'line-width': width(.3, 1, 5), 'line-dasharray': [3, 2] } },
+      road('minor', ['minor', 'service', 'street', 'street_limited', 'busway'], c.minor, width(.3, 2, 17), 12),
+      road('mid', ['secondary', 'tertiary'], c.mid, width(1, 4, 24), 8),
+      road('major', ['motorway', 'trunk', 'primary'], c.major, width(2, 5.5, 32)),
+      { ...road('rail', ['rail'], c.rail, 2, 9), layout: {}, paint: { 'line-color': c.rail, 'line-width': width(.7, 1.6, 5) } },
+      { ...road('sleepers', ['rail'], c.rail, 6, 12), layout: {}, paint: { 'line-color': c.rail, 'line-width': width(1, 5, 13), 'line-dasharray': [.25, 2] } },
+      { id: 'border', type: 'line', ...src, 'source-layer': 'boundary', filter: ['all', ['<=', ['get', 'admin_level'], 4], ['!=', ['get', 'maritime'], 1]],
+        paint: { 'line-color': c.ink, 'line-width': ['match', ['get', 'admin_level'], 2, 2, 1.1], 'line-dasharray': [5, 2, 1, 2], 'line-opacity': .75 } },
+      tall(dark ? '#5a4730' : '#c2a67a', .94),
+      { id: 'grain', type: 'background', paint: { 'background-pattern': 'grain' } },
+      label('n-water', 'water_name', 'pica', 17, { layout: { 'text-letter-spacing': .15 } }, 7),
+      label('n-stream', 'waterway', 'pica', 15, { layout: { 'symbol-placement': 'line', 'text-letter-spacing': .15 } }, 12),
+      label('n-peak', 'mountain_peak', 'pica', 15, { layout: { 'icon-image': 'peak', 'text-anchor': 'top', 'text-offset': [0, .5] } }, 11),
+      label('n-street', 'transportation_name', 'fell', ['interpolate', ['linear'], ['zoom'], 13, 13, 17, 18],
+        { filter: is('primary', 'secondary', 'tertiary', 'trunk', 'minor', 'service'), layout: { 'symbol-placement': 'line', 'text-letter-spacing': .05, 'symbol-spacing': 320 } }, 13.5),
+      label('n-road', 'transportation_name', 'bevan', 11, {
+        filter: ['all', is('motorway', 'trunk', 'primary'), ['has', 'ref']],
+        layout: { 'text-field': ['get', 'ref'], 'symbol-placement': 'line', 'text-rotation-alignment': 'viewport', 'symbol-spacing': 400 } }, 8),
+      label('n-poi', 'poi', 'pica', 14, { filter: ['<=', ['get', 'rank'], 6], layout: { 'icon-image': 'dot', 'text-anchor': 'top', 'text-offset': [0, .4] } }, 15.5),
+      label('n-other', 'place', 'fell', 15, { filter: ['!', is('city', 'town', 'village', 'country', 'continent', 'state')], layout: { 'text-letter-spacing': .12 } }, 13),
+      label('n-village', 'place', 'fell', ['interpolate', ['linear'], ['zoom'], 9, 13, 14, 20], { filter: is('village') }, 9.5),
+      label('n-town', 'place', 'bevan', ['interpolate', ['linear'], ['zoom'], 7, 10, 13, 18], { filter: is('town'), layout: { 'text-transform': 'uppercase', 'text-letter-spacing': .08 } }, 7),
+      label('n-city', 'place', 'bevan', ['interpolate', ['linear'], ['zoom'], 4, 10, 12, 24], { filter: is('city'), layout: { 'text-transform': 'uppercase', 'text-letter-spacing': .1 } }, 4),
+      label('n-state', 'place', 'fell', 18, { filter: is('state'), layout: { 'text-letter-spacing': .35 } }, 5),
+      label('n-country', 'place', 'fell', 22, { filter: is('country'), layout: { 'text-letter-spacing': .3 } }),
+    ].map(l => (l.id === 'n-state' ? { ...l, maxzoom: 8 } : l.id === 'n-country' ? { ...l, maxzoom: 7 } : l)),
+  };
+}
+
+const CAMERA_SVG = `<svg xmlns="http://www.w3.org/2000/svg" class="cam" viewBox="0 0 64 64" width="64" height="64" fill="none" stroke-linecap="round" stroke-linejoin="round"><circle cx="32" cy="32" r="29.500" fill="#f6e8c6" stroke="#8f1d14" stroke-width="4.500"/><circle cx="32" cy="32" r="25" stroke="#33251a" stroke-width="1"/><g stroke="#33251a" stroke-width="2.200" fill="#8a5a34"><path d="M30 38L20 55M34 38L44 55M32 38V56" fill="none"/><rect x="37" y="16" width="11" height="21" rx="1"/><path d="M37 18L33 20.500 30 20 27 22 24 21.500V31.500L27 31 30 33 33 32.500 37 35z" fill="#33251a"/><rect x="20" y="19" width="4.500" height="15"/><rect x="13.500" y="22.500" width="6.500" height="8" rx="1" fill="#c79a4b"/></g><path d="M27 23v7M30 21.500v10M33 22v9.500" stroke="#c9a878" stroke-width="1.100"/></svg>`;
+const ARROWS = {
+  coach: '<i class="coach"></i>',
+  compass: '<svg viewBox="0 0 48 60"><circle cx="24" cy="32" r="19" fill="#f3e5c4" stroke="#33251a" stroke-width="2.600"/><circle cx="24" cy="32" r="15" fill="none" stroke="#33251a"/><path d="M24 3L35 45 24 38z" fill="#7d150d" stroke="#33251a" stroke-width="2.200"/><path d="M24 3L13 45 24 38z" fill="#c9341f" stroke="#33251a" stroke-width="2.200"/></svg>',
+  ink: '<svg viewBox="0 0 48 60"><path d="M24 8L40 48 24 39 8 48z" fill="#33251a" stroke="#f3e5c4" stroke-width="3.500" stroke-linejoin="round"/></svg>',
+};
+
+function oesteImages(map, dark) {
+  const c = OESTE[dark ? 'dark' : 'light'];
+  const draw = (id, w, h, ratio, fn) => {
+    const canvas = document.createElement('canvas');
+    canvas.width = w; canvas.height = h;
+    const x = canvas.getContext('2d');
+    fn(x);
+    if (map.hasImage(id)) map.removeImage(id);
+    map.addImage(id, x.getImageData(0, 0, w, h), { pixelRatio: ratio });
+  };
+  draw('grain', 512, 512, 1.5, x => {
+    const im = x.createImageData(512, 512);
+    for (let i = 0; i < im.data.length; i += 4) {
+      const light = Math.random() > .5;
+      im.data[i] = light ? 255 : 60; im.data[i + 1] = light ? 235 : 40; im.data[i + 2] = light ? 200 : 20;
+      im.data[i + 3] = Math.random() * Math.random() * c.grain;
+    }
+    x.putImageData(im, 0, 0);
+  });
+  draw('trees', 200, 180, 2, x => {
+    x.lineCap = x.lineJoin = 'round';
+    x.strokeStyle = c.tree; x.fillStyle = c.park;
+    for (const [a, b, k] of [[34, 40, 1], [104, 30, .85], [166, 62, 1.05], [66, 104, 1.1], [140, 132, .95]]) {
+      x.lineWidth = 3;
+      x.beginPath(); x.moveTo(a, b + 8 * k); x.lineTo(a, b + 30 * k); x.stroke();
+      x.lineWidth = 2;
+      x.beginPath(); x.moveTo(a, b - 22 * k);
+      x.bezierCurveTo(a + 12 * k, b - 22 * k, a + 20 * k, b - 8 * k, a + 18 * k, b + 4 * k);
+      x.bezierCurveTo(a + 16 * k, b + 16 * k, a - 16 * k, b + 16 * k, a - 18 * k, b + 4 * k);
+      x.bezierCurveTo(a - 20 * k, b - 8 * k, a - 12 * k, b - 22 * k, a, b - 22 * k);
+      x.fill(); x.stroke();
+      x.lineWidth = 1.4;
+      for (let l = 0; l < 4; l++) {
+        x.beginPath(); x.moveTo(a + (1 + l * 4) * k, b + 11 * k); x.lineTo(a + (5 + l * 3.4) * k, b - (10 - l * 3) * k); x.stroke();
+      }
+    }
+  });
+  draw('waves', 150, 96, 1.8, x => {
+    x.strokeStyle = c.ink; x.globalAlpha = .5; x.lineWidth = 2; x.lineCap = 'round';
+    for (const [a, b] of [[14, 24], [88, 52], [30, 80]]) {
+      x.beginPath(); x.moveTo(a, b); x.quadraticCurveTo(a + 10, b - 8, a + 20, b); x.quadraticCurveTo(a + 30, b + 8, a + 42, b); x.stroke();
+    }
+  });
+  draw('dot', 20, 20, 2, x => { x.fillStyle = c.ink; x.beginPath(); x.arc(10, 10, 6, 0, 7); x.fill(); });
+  draw('peak', 36, 30, 2, x => {
+    x.strokeStyle = c.ink; x.lineWidth = 2.5; x.lineJoin = 'round';
+    x.beginPath(); x.moveTo(3, 27); x.lineTo(17, 4); x.lineTo(33, 27); x.moveTo(17, 4); x.lineTo(20, 27); x.moveTo(23, 14); x.lineTo(25, 27); x.stroke();
+  });
+  draw('plate', 40, 40, 2, x => {
+    x.fillStyle = '#f6e8c6'; x.strokeStyle = '#8f1d14'; x.lineWidth = 5;
+    x.fillRect(3, 3, 34, 34); x.strokeRect(3, 3, 34, 34);
+  });
+  const camera = new Image();
+  camera.onload = () => {
+    if (!map.getSource('radars')) return;
+    draw('camera', 160, 160, 160 / 38, x => x.drawImage(camera, 0, 0, 160, 160));
+  };
+  camera.src = `data:image/svg+xml,${encodeURIComponent(CAMERA_SVG.replace('width="64" height="64"', 'width="160" height="160"'))}`;
+}
