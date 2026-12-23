@@ -1,0 +1,158 @@
+'use strict';
+/* Botones y ajustes en la pantalla del coche. Android Auto solo pasa toques sueltos (app.tap) y arrastres (app.pan):
+   todo son botones grandes, y las listas largas llevan flechas para pasar de página. */
+const Car = IN_CAR ? (() => {
+  const SIZES = { normal: ['Normal', 16, 1.05], large: ['Grande', 18.5, 1.25], huge: ['Muy grande', 21, 1.45] };
+  const size = () => SIZES[data.carSize] || SIZES.large;
+  const P = {
+    gear: 'M4 7h9M17 7h3M4 17h3M11 17h9M15 4.500v5M9 14.500v5', stop: 'M6 6l12 12M18 6L6 18', list: 'M9 6h11M9 12h11M9 18h11M4 6h.01M4 12h.01M4 18h.01',
+    cube: 'M12 3.500l7.500 4.200v8.600L12 20.500l-7.500-4.200V7.700zM4.500 7.700L12 12l7.500-4.300M12 12v8.500', up: 'M6 15l6-6 6 6', down: 'M6 9l6 6 6-6',
+    map: 'M4 6l5-2 6 2 5-2v14l-5 2-6-2-5 2zM9 4v14M15 6v14', voice: 'M4 10v4h3.500L12 18V6l-4.500 4zM15.500 9.500a4 4 0 0 1 0 5M18 7a8 8 0 0 1 0 10', eye: ICONS.see,
+  };
+  const svg = p => `<svg viewBox="0 0 24 24"><path d="${p}"/></svg>`;
+  let tab = null, page = 0, idle, worst = [0, 0];
+
+  document.body.insertAdjacentHTML('beforeend', '<div id="carbar"></div><section id="carmenu" hidden></section>');
+
+  // ---- Tamaño ----
+  const scaled = (v, k) => (typeof v === 'number' ? v * k
+    : Array.isArray(v) && v[0] === 'interpolate' ? v.map((x, i) => (i > 3 && i % 2 === 0 ? scaled(x, k) : x)) : v);
+  /** Nombres, radares y ruta también crecen, no solo los paneles. */
+  map.on('style.load', () => {
+    const k = size()[2];
+    for (const l of map.getStyle().layers) {
+      for (const p of ['text-size', 'icon-size']) if (l.layout && l.layout[p]) map.setLayoutProperty(l.id, p, scaled(l.layout[p], k));
+      if (/^(far|near|jams|route)(-edge)?$/.test(l.id)) map.setPaintProperty(l.id, 'line-width', scaled(l.paint['line-width'], k));
+    }
+  });
+  function dressCar() {
+    const s = document.documentElement.style;
+    s.fontSize = `${size()[1]}px`;
+    s.setProperty('--zoom', size()[2]);
+  }
+
+  /** Solo se escribe lo que se cambia aquí: el resto de datos los lleva el móvil. */
+  function put(changes) {
+    Object.assign(data, changes, { carAt: Date.now() });
+    Native.save(JSON.stringify({ ...JSON.parse(Native.load()), ...changes, carAt: data.carAt }));
+  }
+
+  // ---- Botones ----
+  const button = (id, path, text, cls = '') => `<button class="mini ${cls}" data-car="${id}">${svg(path)}${text}</button>`;
+  const routeButtons = () => `<div class="carrow">${button('steps', P.list, 'Pasos')}${button('menu', P.gear, 'Ajustes')}${button('stop', P.stop, 'Salir', 'stop')}</div>`;
+  function bar() {
+    $('carbar').hidden = guided();
+    $('carbar').innerHTML = button('home', ICONS.home, 'Casa') + button('work', ICONS.work, 'Trabajo') + button('tilt', P.cube, 'Relieve', myPitch > 12 ? 'on' : '') + button('menu', P.gear, 'Ajustes');
+  }
+  function goSaved(key, name) {
+    const p = JSON.parse(Native.load())[key];
+    if (p) { toast(`Calculando la ruta a ${name}…`); app.goTo(p); } else toast(`Guarda tu ${name} desde el móvil: busca la dirección y toca Guardar.`);
+  }
+  const ACTIONS = {
+    home: () => goSaved('home', 'casa'), work: () => goSaved('work', 'trabajo'),
+    tilt: () => { tilt(myPitch <= 12); bar(); },
+    menu: () => open(tab && tab !== 'steps' ? null : 'map'), steps: () => open(tab === 'steps' ? null : 'steps'),
+    stop: () => { open(null); closeSheet(); setFollow(true); bar(); }, close: () => open(null),
+    whole: () => { open(null); showAll(); comeBack(); }, next: () => turn(1), prev: () => turn(-1),
+  };
+  function tilt(up) {
+    myPitch = up ? 50 : 0;
+    put({ carFlat: !up });
+    map.easeTo({ pitch: myPitch, duration: 500 });
+  }
+
+  // ---- Ajustes ----
+  const choice = (key, now, list) => `<div class="cargrid">${list.map(([v, name, pre = '']) => `<button class="pick${now === v ? ' on' : ''}" data-key="${key}" data-value="${esc(v)}">${pre}<span>${name}</span></button>`).join('')}</div>`;
+  const yes = [['1', 'Sí'], ['', 'No']];
+  const TABS = {
+    steps: ['Ruta', P.list, () => (guided() && route.steps ? `<div class="cargrid"><button class="pick" data-car="whole"><span>Ver toda la ruta</span></button><button class="pick${data.noTolls ? ' on' : ''}" data-key="noTolls" data-value="${data.noTolls ? '' : 1}"><span>Evitar peajes</span></button></div>${stepList()}` : '')],
+    map: ['Mapa', P.map, () => `<h3>Mapa</h3>${choice('map', themeId(), Object.entries(THEMES).map(([k, t]) => [k, t.name, `<i class="swatch s-${k}"></i>`]))}
+      ${Object.keys(theme().markers).length > 1 ? `<h3>Tu marcador</h3>${choice('marker', markerId(), Object.entries(theme().markers).map(([k, m]) => [k, m.name, sprite(m.flat || m.up, 'mini3d')]))}` : ''}`],
+    voice: ['Voz', P.voice, () => `<h3>Al acercarte a un radar</h3>${choice('radarVoice', data.radarVoice || 'over', [['over', 'Hablar solo si corro'], ['never', 'Solo sonido'], ['always', 'Hablar siempre']])}
+      <h3>Voz</h3>${choice('speaker', data.speaker || '', ['', ...speakers].map((k, i) => [k, k ? `Voz ${i}` : 'Google']))}`],
+    screen: ['Pantalla', P.eye, () => `<h3>Tamaño</h3>${choice('carSize', SIZES[data.carSize] ? data.carSize : 'large', Object.entries(SIZES).map(([k, s]) => [k, s[0]]))}
+      <h3>Aspecto</h3>${choice('theme', data.theme, [['auto', 'Automático'], ['light', 'Claro'], ['dark', 'Oscuro']])}
+      <h3>Vista en relieve</h3>${choice('tilt', myPitch > 12 ? '1' : '', yes)}
+      <h3>Tráfico</h3>${Traffic.hasKey() ? choice('traffic', Traffic.on() ? '1' : '', yes) : '<p>Pon la clave de TomTom desde el móvil.</p>'}
+      <h3>Evitar peajes</h3>${choice('noTolls', data.noTolls ? '1' : '', yes)}`],
+  };
+  const reload = () => map.setStyle(styleNow(), { diff: false });
+  const SET = {
+    map: v => { put({ map: v }); redress(); },
+    marker: v => { put(themeId() === 'oeste' ? { arrow: v } : { markers: { ...data.markers, [themeId()]: v } }); drawArrow(); },
+    radarVoice: v => put({ radarVoice: v }),
+    speaker: v => { put({ speaker: v }); Native.say('Esta es la voz que has elegido.', ''); },
+    carSize: v => { put({ carSize: v }); dressCar(); reload(); },
+    theme: v => { put({ theme: v }); redress(); },
+    tilt: v => { tilt(Boolean(v)); bar(); },
+    traffic: v => { put({ traffic: Boolean(v) }); reload(); },
+    noTolls: v => { put({ noTolls: Boolean(v) }); if (guided()) { toast('Buscando otra ruta…'); loadRoute(false); } },
+  };
+
+  /** Los botones de Android Auto aparecen y se van: con el panel abierto se guarda su hueco para no dar saltos.
+      Se mide de nuevo al abrirlo: al salir de la pantalla dividida llega antes el hueco viejo que el bueno. */
+  function room() {
+    worst = [Math.max(worst[0], area[1]), Math.max(worst[1], innerWidth - area[2])];
+    const s = document.documentElement.style;
+    s.setProperty('--pt', `${worst[0]}px`);
+    s.setProperty('--pr', `${worst[1]}px`);
+  }
+
+  function open(to) {
+    const fresh = to !== tab;
+    tab = to;
+    if (fresh) page = 0;
+    if (fresh && tab) { worst = [0, 0]; room(); }
+    const m = $('carmenu');
+    m.hidden = !tab;
+    document.documentElement.classList.toggle('carmenu', Boolean(tab));
+    if (fresh && follow && me) moveToMe(); // Que el panel no tape el coche.
+    clearTimeout(idle);
+    if (!tab) return;
+    m.innerHTML = `<header><div id="carpages" hidden><button class="mini" data-car="prev" aria-label="Subir">${svg(P.up)}</button><button class="mini" data-car="next" aria-label="Bajar">${svg(P.down)}</button></div><button class="mini" data-car="close">${svg(P.stop)}Cerrar</button></header>
+      <nav>${Object.entries(TABS).filter(([k]) => k !== 'steps' || guided()).map(([k, t]) => `<button class="mini${k === tab ? ' on' : ''}" data-tab="${k}">${svg(t[1])}${t[0]}</button>`).join('')}</nav>
+      <div id="carbody"><div id="carlist">${TABS[tab][2]()}</div></div>`;
+    turn(0);
+    if (!speakers.length) Native.voices();
+    // En marcha se quita solo, para que no se quede tapando el mapa.
+    idle = setTimeout(() => { if (me && me.speed > 2) open(null); else open(tab); }, 20000);
+  }
+  function turn(by) {
+    const b = $('carbody'), f = $('carpages');
+    f.hidden = b.scrollHeight <= b.clientHeight + 4;
+    const last = Math.max(0, b.scrollHeight - b.clientHeight);
+    page = Math.max(0, Math.min(last, page + by * b.clientHeight * .8));
+    b.scrollTop = page;
+    const [up, down] = f.children;
+    up.classList.toggle('off', page < 2);
+    down.classList.toggle('off', page > last - 2);
+  }
+
+  document.addEventListener('click', e => {
+    const b = e.target.closest('button');
+    if (!b) return;
+    if (b.dataset.car) ACTIONS[b.dataset.car]();
+    else if (b.dataset.tab) open(b.dataset.tab);
+    else if (b.dataset.key) { SET[b.dataset.key](b.dataset.value); open(tab); }
+  });
+
+  const onArea = app.onArea, pan = app.pan, tap = app.tap, onRoute = app.onRoute, onVoices = app.onVoices;
+  app.onArea = (l, t, r, b) => {
+    onArea(l, t, r, b);
+    if (tab) { room(); turn(0); }
+  };
+  app.pan = (x, y) => (tab ? turn(y / ($('carbody').clientHeight * .8)) : pan(x, y));
+  app.tap = (x, y) => {
+    if (tab && !document.elementFromPoint(x, y)?.closest('#carmenu, #sheet, #hud')) return open(null);
+    tap(x, y);
+  };
+  app.onRoute = r => { onRoute(r); if (!r && tab === 'steps') open(null); bar(); };
+  app.onVoices = list => { onVoices(list); if (tab === 'voice') open(tab); };
+
+  // La carretera por la que vas se pone justo al lado de la velocidad.
+  new ResizeObserver(() => document.documentElement.style.setProperty('--dash', `${$('dash').offsetWidth}px`)).observe($('dash'));
+  if (data.carFlat) myPitch = 0;
+  dressCar();
+  bar();
+  return { bar, routeButtons };
+})() : null;
