@@ -1,0 +1,1568 @@
+'use strict';
+const $ = id => document.getElementById(id);
+const ICONS = {
+  home: 'M4 11l8-7 8 7M6 9.500V20h12V9.500M10 20v-5h4v5', work: 'M4 8h16v11H4zM9 8V5h6v3M4 13h16',
+  car: 'M4 16v-4l2-5h12l2 5v4zM4 12h16M7 16v2M17 16v2', fuel: 'M5 20V5h8v15M4 20h10M7 9h4M13 11h2.500v6a1.700 1.700 0 0 0 3.500 0V9l-2.500-2.500',
+  parking: 'M9 19V5h4a4 4 0 0 1 0 8H9', eat: 'M8 4v16M5.500 4v4.500a2.500 2.500 0 0 0 5 0V4M16.500 20V4c-2 1-3 4-3 8h3',
+  shop: 'M4 5h2.500l2 10h9l2-7H7.500M10 19.500h.01M16.500 19.500h.01', pharmacy: 'M12 5v14M5 12h14', cash: 'M3.500 7h17v10h-17zM12 14.500a2.500 2.500 0 1 0 0-5 2.500 2.500 0 0 0 0 5z',
+  charge: 'M13 3L6 13.500h5L10 21l8-11h-5.500z', fav: 'M12 4.500l2.300 4.800 5.200.700-3.800 3.600.900 5.200-4.600-2.500-4.600 2.500.900-5.200L4.500 10l5.200-.700z',
+  want: 'M6 21V4h11l-2.500 4L17 12H6', sleep: 'M4 18V7M4 15h16v3M20 15v-2a3 3 0 0 0-3-3h-6v5M7.500 12.500h.01', see: 'M3 12c3-5 6-6.500 9-6.500s6 1.500 9 6.500c-3 5-6 6.500-9 6.500S6 17 3 12zM12 14.500a2.500 2.500 0 1 0 0-5 2.500 2.500 0 0 0 0 5z', other: 'M12 12h.01',
+};
+const icon = k => `<svg viewBox="0 0 24 24"><path d="${ICONS[k]}"/></svg>`;
+const CATS = {
+  fav: ['Favorito', '#d99a1c'], want: ['Quiero ir', '#7c5cc4'], eat: ['Comer', '#d9663b'],
+  sleep: ['Dormir', '#3f78b8'], see: ['Ver', '#2b8c72'], other: ['Otro', '#75807a'],
+};
+const PROFILES = { car: ['Coche', 'driving'], foot: ['A pie', 'walking'], bike: ['Bici', 'bicycling'] };
+
+const data = Object.assign({ places: [], theme: 'auto', map: 'normal', arrow: 'coach', profile: 'car', view: null, recent: [] },
+  JSON.parse(Native.load()));
+if (!data.v) { data.v = 2; data.arrow = 'coach'; }
+// En la pantalla del coche va la misma página, sin menús. Los datos los manda el móvil: aquí solo se apunta dónde se aparca.
+const IN_CAR = location.search === '?car';
+// La app lee aquí qué frases grabadas tocan (voces/…). Vacío: la voz del móvil.
+const voicePack = () => '';
+const save = () => { data.voicePack = voicePack(); Native.save(JSON.stringify(IN_CAR ? { ...JSON.parse(Native.load()), car: data.car, noTolls: data.noTolls } : data)); };
+if (IN_CAR) {
+  data.profile = 'car';
+  document.documentElement.classList.add('car');
+}
+
+let me = null;          // Última posición: {lat, lon, bearing, speed}
+let follow = false;     // El mapa sigue la posición
+let driving = false;
+let byCar = true;
+let route = null;       // {to, options, index}
+let radars = [];
+let selected = null;    // Marcador del sitio que se está viendo
+let sheetKind = null;
+let requestId = 0;
+const waiting = new Map();
+
+// ---- Ayudas ----
+
+const esc = s => String(s).replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+const km = m => m < 950 ? `${Math.max(10, Math.round(m / 10) * 10)} m`
+  : `${(m / 1000).toLocaleString('es', { maximumFractionDigits: m < 20000 ? 1 : 0 })} km`;
+const time = s => {
+  const min = Math.max(1, Math.round(s / 60));
+  return min < 60 ? `${min} min` : `${Math.floor(min / 60)} h ${min % 60} min`;
+};
+const meters = (a, b) => new maplibregl.LngLat(a[0], a[1]).distanceTo(new maplibregl.LngLat(b[0], b[1]));
+
+function get(url) {
+  return new Promise((resolve, reject) => {
+    const id = ++requestId;
+    waiting.set(id, body => {
+      if (body === null) return reject(new Error('red'));
+      const json = JSON.parse(body);
+      if (json.httpStatus) return reject(Object.assign(new Error('servidor'), { status: json.httpStatus }));
+      resolve(json);
+    });
+    Native.get(id, url);
+  });
+}
+
+let toastTimer;
+function toast(text) {
+  $('toast').textContent = text;
+  $('toast').hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { $('toast').hidden = true; }, 4000);
+}
+
+// ---- Mapa ----
+
+const isDark = () => data.theme === 'dark' || (data.theme === 'auto' && Native.isDark());
+const isOeste = () => data.map === 'oeste';
+const styleNow = () => (isOeste() ? oesteStyle(isDark()) : cozyStyle(isDark()));
+const routeColors = () => (isOeste() ? OESTE : COZY)[isDark() ? 'dark' : 'light'];
+function dress() {
+  document.documentElement.classList.toggle('dark', isDark());
+  document.documentElement.classList.toggle('oeste', isOeste());
+  document.documentElement.dataset.size = IN_CAR ? 'car' : data.size || 'small';
+}
+dress();
+
+// Lo que ya se ha visto queda guardado en el móvil: abre antes y funciona sin conexión.
+const KEEP = 4000;
+const store = window.caches ? caches.open('mapa') : Promise.reject(new Error('sin caché'));
+store.catch(() => {});
+async function cached(params, abort, first) {
+  const url = params.url.replace(/^\w+:/, 'https:');
+  const box = await store.catch(() => null);
+  const saved = box && await box.match(url);
+  if (saved && first) return { data: await (params.type === 'json' ? saved.json() : saved.arrayBuffer()) };
+  try {
+    const r = await fetch(url, { signal: first ? abort.signal : AbortSignal.timeout(6000) });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+    if (box) box.put(url, r.clone()).catch(() => {});
+    return { data: await (params.type === 'json' ? r.json() : r.arrayBuffer()) };
+  } catch (e) {
+    if (saved) return { data: await (params.type === 'json' ? saved.json() : saved.arrayBuffer()) };
+    throw e;
+  }
+}
+maplibregl.addProtocol('guardado', (p, a) => cached(p, a, true));
+maplibregl.addProtocol('fresco', (p, a) => cached(p, a, false));
+setTimeout(() => store.then(async box => {
+  const keys = await box.keys();
+  if (keys.length > KEEP) await Promise.all(keys.slice(0, keys.length - KEEP + 800).map(k => box.delete(k)));
+}).catch(() => {}), 15000);
+
+const map = new maplibregl.Map({
+  container: 'map',
+  style: styleNow(),
+  center: data.view ? data.view.center : [-3.7, 40.2],
+  zoom: data.view ? data.view.zoom : 5,
+  attributionControl: false,
+  pixelRatio: Math.min(devicePixelRatio, 2), // Más no se aprecia y cuesta el doble.
+  fadeDuration: 100,
+  maxPitch: 70,
+  // Nuestras letras solo cubren el alfabeto latino. Para el resto, las del servidor del mapa.
+  transformRequest: url => {
+    const m = /\/fonts\/[a-z]+-(\d+)-(\d+)\.pbf$/.exec(url);
+    return m && !['0', '256', '8192'].includes(m[1])
+      ? { url: `guardado://tiles.openfreemap.org/fonts/Noto%20Sans%20Regular/${m[1]}-${m[2]}.pbf` }
+      : { url: url.startsWith('https://tiles.mapterhorn.com/') ? url.replace('https:', 'guardado:')
+        : !url.startsWith('https://tiles.openfreemap.org/') || url.includes('/sprites/') ? url
+        : url.replace('https:', url.endsWith('.pbf') ? 'guardado:' : 'fresco:') };
+  },
+});
+setTimeout(() => { $('credit').classList.add('gone'); }, 4000); // Después, en Ajustes > Créditos.
+
+const empty = { type: 'FeatureCollection', features: [] };
+
+// Se repite al cambiar entre claro y oscuro, porque el estilo nuevo llega sin nuestras capas.
+map.on('style.load', () => {
+  const colors = routeColors();
+  if (isOeste()) oesteImages(map, isDark());
+  Traffic.dress(map, isOeste() ? 'oeste' : 'normal');
+  map.addSource('route', { type: 'geojson', data: empty });
+  const soft = { 'line-cap': 'round', 'line-join': 'round' };
+  map.addLayer({ id: 'route', type: 'line', source: 'route', layout: soft, paint: { 'line-color': colors.routeAlt, 'line-width': 5, 'line-opacity': .85 } });
+  // La ruta va en dos trozos: el de aquí al lado cambia sin parar y el resto casi nunca. Así no pesa.
+  const wide = k => ['interpolate', ['linear'], ['zoom'], 8, 4 * k, 14, 6 * k, 18, 13 * k];
+  for (const id of ['far', 'near']) map.addSource(id, { type: 'geojson', data: empty });
+  for (const id of ['far', 'near']) map.addLayer({ id: `${id}-edge`, type: 'line', source: id, layout: soft, paint: { 'line-color': colors.routeEdge, 'line-width': wide(1.5) } });
+  for (const id of ['far', 'near']) map.addLayer({ id, type: 'line', source: id, layout: soft, paint: { 'line-color': colors.route, 'line-width': wide(1) } });
+  const jam = Traffic.colors(isOeste() ? 'oeste' : 'normal');
+  map.addSource('jams', { type: 'geojson', data: empty });
+  map.addLayer({
+    id: 'jams', type: 'line', source: 'jams', layout: { 'line-cap': 'round', 'line-join': 'round' },
+    paint: { 'line-color': ['match', ['get', 'size'], 1, jam.slow, 2, isOeste() ? jam.worst : jam.jam, jam.worst], 'line-width': ['interpolate', ['linear'], ['zoom'], 8, 2.5, 14, 4, 18, 8] },
+  });
+  map.addSource('radars', { type: 'geojson', data: empty });
+  map.addLayer({
+    id: 'radars', type: 'circle', source: 'radars', minzoom: 8, ...(isOeste() ? { maxzoom: 12.5 } : {}),
+    paint: {
+      'circle-color': '#fff', 'circle-stroke-color': '#c9211b',
+      'circle-radius': ['interpolate', ['linear'], ['zoom'], 8, 2, 13, 9, 16, 12],
+      'circle-stroke-width': ['interpolate', ['linear'], ['zoom'], 8, 1.5, 13, 3.5, 16, 4.5],
+    },
+  });
+  if (isOeste()) {
+    map.addLayer({
+      id: 'radar-plates', type: 'symbol', source: 'radars', minzoom: 12.5, filter: ['!=', ['get', 'text'], ''],
+      layout: {
+        'text-field': ['get', 'text'], 'text-font': ['bevan'], 'text-size': 14, 'text-anchor': 'left', 'text-offset': [1.55, 0],
+        'icon-image': 'plate', 'icon-text-fit': 'both', 'icon-text-fit-padding': [3, 7, 3, 12],
+        'text-allow-overlap': true, 'icon-allow-overlap': true, 'text-ignore-placement': true, 'icon-ignore-placement': true,
+      },
+      paint: { 'text-color': '#33251a' },
+    });
+    map.addLayer({
+      id: 'radar-cameras', type: 'symbol', source: 'radars', minzoom: 12.5,
+      layout: { 'icon-image': 'camera', 'icon-allow-overlap': true, 'icon-ignore-placement': true },
+    });
+  } else map.addLayer({
+    id: 'radar-limits', type: 'symbol', source: 'radars', minzoom: 12.5,
+    layout: {
+      'text-field': ['get', 'text'], 'text-font': ['nunito700'],
+      'text-size': 11, 'text-allow-overlap': true, 'text-ignore-placement': true,
+    },
+    paint: { 'text-color': '#111' },
+  });
+  drawRadars();
+  drawRoute();
+  lighten();
+  relief(true);
+});
+
+/** Al volante sobran los adornos. */
+function lighten() {
+  for (const id of ['trees', 'waves']) {
+    if (map.getLayer(id)) map.setLayoutProperty(id, 'visibility', driving ? 'none' : 'visible');
+  }
+}
+
+map.on('idle', () => Traffic.look(map));
+setInterval(() => {
+  if (document.hidden || !map.getSource('flow')) return;
+  map.refreshTiles('flow');
+  Traffic.look(map);
+}, 120000);
+
+let viewTimer;
+map.on('moveend', () => {
+  clearTimeout(viewTimer);
+  viewTimer = setTimeout(() => {
+    const c = map.getCenter();
+    data.view = { center: [c.lng, c.lat], zoom: Math.min(map.getZoom(), 16) };
+    save();
+  }, 2500);
+});
+map.on('dragstart', e => { if (e.originalEvent) setFollow(false); });
+
+// Con dos dedos arriba o abajo se inclina el mapa. Al conducir se respeta la inclinación y el zoom que elijas.
+let touching = 0, myPitch = 50, myZoom = null, lifted = null;
+for (const type of ['touchstart', 'touchend', 'touchcancel']) {
+  map.getCanvasContainer().addEventListener(type, e => { touching = e.touches.length; }, { passive: true });
+}
+map.on('pitchend', e => { if (e.originalEvent && driving) myPitch = map.getPitch(); });
+map.on('zoomend', e => { if (e.originalEvent && driving) myZoom = map.getZoom(); });
+map.on('pitch', () => relief());
+map.on('zoomend', () => relief());
+
+/** Edificios en 3D y montañas de verdad, solo con el mapa inclinado: en plano no se verían y gastarían igual. */
+function relief(force) {
+  if (!map.getLayer('tall')) return;
+  const p = map.getPitch(), z = map.getZoom();
+  const now = `${p > 12 && z > 13.8}${p > 25 && z < 14 && !driving}`;
+  if (now === lifted && !force) return;
+  lifted = now;
+  const up = p > 12 && z > 13.8;
+  map.setLayoutProperty('tall', 'visibility', up ? 'visible' : 'none');
+  map.setPaintProperty('building', 'fill-opacity', up ? .35 : 1);
+  const hills = p > 25 && z < 14 && !driving;
+  if (Boolean(map.getTerrain()) !== hills) map.setTerrain(hills ? { source: 'terrain', exaggeration: 1.5 } : null);
+  $('tilt').classList.toggle('on', p > 12);
+}
+
+map.on('click', e => {
+  closeResults();
+  if (driving) return;
+  const box = [[e.point.x - 14, e.point.y - 14], [e.point.x + 14, e.point.y + 14]];
+  if (route) {
+    const other = map.queryRenderedFeatures(box, { layers: ['route'] }).at(0);
+    if (other) return choose(other.properties.index);
+  }
+  if (map.getZoom() >= 11) {
+    const radar = map.queryRenderedFeatures(box, { layers: ['radars', 'radar-cameras'].filter(l => map.getLayer(l)) })[0];
+    if (radar) return showRadar(radars[radar.properties.i]);
+  }
+  const inc = map.getLayer('incidents') && map.queryRenderedFeatures(box, { layers: ['incidents'] })[0];
+  if (inc && !route) {
+    const d = Traffic.describe(inc.properties.i);
+    return openSheet('radar', head(d.title, '') + d.lines.map(l => `<p>${esc(l)}</p>`).join(''));
+  }
+  const poi = map.queryRenderedFeatures(box).find(f => f.sourceLayer === 'poi' && f.properties.name);
+  if (poi && !route) {
+    const [lon, lat] = poi.geometry.coordinates;
+    return showPlace({ name: poi.properties['name:es'] || poi.properties.name, lat, lon });
+  }
+  if (sheetKind === 'place' || sheetKind === 'radar') closeSheet();
+});
+
+// Pulsación larga: elegir cualquier punto.
+let press;
+map.on('touchstart', e => {
+  clearTimeout(press);
+  if (e.points.length > 1) return;
+  press = setTimeout(() => dropPin(e.lngLat), 550);
+});
+for (const type of ['touchend', 'touchcancel', 'move']) map.on(type, () => clearTimeout(press));
+map.on('contextmenu', e => { clearTimeout(press); dropPin(e.lngLat); });
+
+function dropPin(at) {
+  if (route || driving) return;
+  const place = { name: 'Punto en el mapa', lat: at.lat, lon: at.lng };
+  showPlace(place);
+  get(`https://photon.komoot.io/reverse?lat=${at.lat}&lon=${at.lng}`).then(r => {
+    if (!r.features.length || current !== place) return;
+    const p = describe(r.features[0]);
+    place.name = p.name;
+    place.address = p.address;
+    if (sheetKind === 'place') showPlace(place, false);
+  }).catch(() => {});
+}
+
+function element(className, color) {
+  const box = document.createElement('div');
+  box.className = 'pinbox';
+  const pin = document.createElement('div');
+  pin.className = className;
+  if (color) pin.style.setProperty('--c', color);
+  box.append(pin);
+  return box;
+}
+
+let placeMarkers = [];
+function drawPlaces() {
+  placeMarkers.forEach(m => m.remove());
+  placeMarkers = data.places.map(p => {
+    const el = element('pin', CATS[p.cat][1]);
+    el.firstChild.innerHTML = icon(p.cat);
+    el.setAttribute('role', 'button');
+    el.setAttribute('aria-label', p.name);
+    el.addEventListener('click', e => { e.stopPropagation(); if (!route) showPlace(p); });
+    return new maplibregl.Marker({ element: el, anchor: 'bottom' }).setLngLat([p.lon, p.lat]).addTo(map);
+  });
+  if (data.car && !driving) {
+    const el = element('spot', '');
+    el.firstChild.textContent = 'P';
+    el.setAttribute('role', 'button');
+    el.setAttribute('aria-label', 'Mi coche');
+    el.addEventListener('click', e => { e.stopPropagation(); if (!route) showCar(); });
+    placeMarkers.push(new maplibregl.Marker({ element: el }).setLngLat([data.car.lon, data.car.lat]).addTo(map));
+  }
+}
+
+// ---- Accesos rápidos y sitios cercanos ----
+
+const NEARBY = {
+  fuel: ['Gasolineras', '[amenity=fuel]', 6000], parking: ['Parking', '[amenity=parking][access!~"private|customers|no"]', 1500],
+  eat: ['Comer', '[amenity~"^(restaurant|fast_food|cafe|bar)$"][name]', 1200], shop: ['Súper', '[shop=supermarket]', 2500],
+  pharmacy: ['Farmacias', '[amenity=pharmacy]', 2500], cash: ['Cajeros', '[amenity~"^(atm|bank)$"]', 2000],
+  charge: ['Recarga', '[amenity=charging_station]', 5000],
+};
+let nearbyMarkers = [];
+function clearNearby() {
+  nearbyMarkers.forEach(m => m.remove());
+  nearbyMarkers = [];
+}
+
+function drawChips() {
+  $('chips').innerHTML = [['home', 'Casa'], ['work', 'Trabajo'], ['car', 'Mi coche'], ...Object.entries(NEARBY).map(([k, v]) => [k, v[0]])]
+    .map(([k, n]) => `<button data-chip="${k}">${icon(k)}${n}</button>`).join('');
+  document.querySelectorAll('[data-chip]').forEach(b => {
+    b.onclick = () => {
+      const k = b.dataset.chip;
+      if (k === 'car') return showCar();
+      if (NEARBY[k]) return showNearby(k);
+      if (data[k]) { showPlace({ ...data[k] }, false); return me ? startRoute(data[k]) : undefined; }
+      toast(`Busca tu ${k === 'home' ? 'casa' : 'trabajo'} o mantén pulsado el mapa. Luego toca Guardar.`);
+    };
+  });
+}
+
+function showCar() {
+  if (data.car) return showPlace({ ...data.car, name: 'Mi coche', address: `Aparcado: ${data.car.when}`, parked: true });
+  if (!me) { Native.locate(); return toast('Buscando tu ubicación. Prueba otra vez en unos segundos.'); }
+  park();
+}
+
+function park() {
+  const when = new Date().toLocaleString('es', { weekday: 'long', hour: '2-digit', minute: '2-digit' });
+  data.car = { lat: me.lat, lon: me.lon, when };
+  save();
+  drawPlaces();
+  toast('He guardado dónde está tu coche.');
+}
+
+function showNearby(kind) {
+  const [title, filter, radius] = NEARBY[kind];
+  const c = map.getZoom() >= 11 || !me ? map.getCenter() : { lat: me.lat, lng: me.lon };
+  closeSheet();
+  openSheet('nearby', head(title, 'Buscando cerca…'));
+  const turn = ++nearbyTurn;
+  get('https://overpass-api.de/api/interpreter?data=' + encodeURIComponent(
+    `[out:json][timeout:20];nwr${filter}(around:${radius},${c.lat.toFixed(5)},${c.lng.toFixed(5)});out center tags 80;`))
+    .then(json => {
+      if (turn !== nearbyTurn || sheetKind !== 'nearby') return;
+      const from = me ? [me.lon, me.lat] : [c.lng, c.lat];
+      const list = json.elements.map(e => {
+        const t = e.tags || {}, at = e.center || e;
+        const street = [t['addr:street'], t['addr:housenumber']].filter(Boolean).join(' ');
+        return {
+          name: t.name || t.brand || t.operator || title.replace(/s$/, ''), address: street, lat: at.lat, lon: at.lon,
+          hours: t.opening_hours, phone: t.phone || t['contact:phone'], away: meters(from, [at.lon, at.lat]),
+        };
+      }).sort((a, b) => a.away - b.away).slice(0, 30);
+      openSheet('nearby', head(title, list.length ? '' : `No hay ninguno apuntado a menos de ${km(radius)}.`)
+        + `<div class="list">${list.map(p => placeRow(p.name, [km(p.away), p.address, p.hours].filter(Boolean).join(' · '), '', kind)).join('')}</div>`);
+      document.querySelectorAll('#sheet .item').forEach((b, i) => { b.onclick = () => showPlace(list[i]); });
+      nearbyMarkers = list.map(p => {
+        const el = element('pin small', '#c9211b');
+        el.addEventListener('click', e => { e.stopPropagation(); showPlace(p); });
+        return new maplibregl.Marker({ element: el, anchor: 'bottom' }).setLngLat([p.lon, p.lat]).addTo(map);
+      });
+      if (list.length) {
+        const b = new maplibregl.LngLatBounds();
+        list.slice(0, 10).forEach(p => b.extend([p.lon, p.lat]));
+        setFollow(false);
+        map.fitBounds(b, { maxZoom: 16, padding: { top: 140, left: 40, right: 80, bottom: $('sheet').offsetHeight + 30 } });
+      }
+    }).catch(() => {
+      if (turn === nearbyTurn && sheetKind === 'nearby') openSheet('nearby', head(title, 'No se ha podido buscar. Prueba otra vez en un momento.'));
+    });
+}
+let nearbyTurn = 0;
+
+// ---- Panel de abajo ----
+
+function openSheet(kind, html) {
+  const s = $('sheet');
+  const fresh = s.hidden || sheetKind !== kind;
+  sheetKind = kind;
+  s.innerHTML = `<div class="grab" aria-hidden="true"></div>${html}`;
+  s.hidden = false;
+  s.scrollTop = 0;
+  s.className = driving ? 'trip' : '';
+  s.style.transform = '';
+  if (fresh) { s.style.animation = 'none'; void s.offsetHeight; s.style.animation = ''; }
+  const close = s.querySelector('.close');
+  if (close) close.onclick = closeSheet;
+}
+new ResizeObserver(() => {
+  document.documentElement.style.setProperty('--sheet', `${$('sheet').offsetHeight}px`);
+}).observe($('sheet'));
+
+// El panel se baja con el dedo para cerrarlo y se sube para verlo entero.
+(() => {
+  const s = $('sheet');
+  let y0 = null, dy = 0;
+  s.addEventListener('touchstart', e => { y0 = !driving && (s.scrollTop <= 0 || e.target.closest('.grab')) ? e.touches[0].clientY : null; dy = 0; }, { passive: true });
+  s.addEventListener('touchmove', e => {
+    if (y0 === null) return;
+    dy = e.touches[0].clientY - y0;
+    if (dy > 0 && s.scrollTop <= 0) { s.style.transform = `translateY(${dy}px)`; e.preventDefault(); }
+  }, { passive: false });
+  s.addEventListener('touchend', () => {
+    if (y0 === null) return;
+    if (dy > 90 && s.scrollTop <= 0) closeSheet();
+    else if (dy < -40) s.classList.add('full');
+    s.style.transform = '';
+    y0 = null;
+  });
+})();
+
+function closeSheet() {
+  sheetKind = null;
+  current = null;
+  $('sheet').hidden = true;
+  if (selected) { selected.remove(); selected = null; }
+  clearNearby();
+  if (route) {
+    if (route.guiding) { Native.nav(''); hideTurn(); }
+    route = null;
+    drawRoute();
+  }
+  if (driving) showDriving();
+}
+
+/** Barra de abajo cuando solo se avisa de radares, sin ruta. */
+function showDriving() {
+  if (IN_CAR) return; // Allí los botones son los de Android Auto.
+  openSheet('drive', '<header><div><h2>Avisos de radar activados</h2></div><button class="btn stop" id="stop">Salir</button></header>');
+  on('stop', () => Native.drive(false));
+}
+
+const head = (title, sub) => `<header><div><h2>${esc(title)}</h2>${sub ? `<p>${esc(sub)}</p>` : ''}</div>
+  <button class="close" aria-label="Cerrar"><svg><use href="#i-x"/></svg></button></header>`;
+const on = (id, fn) => { $(id).onclick = fn; };
+
+let current = null;
+function showPlace(p, move = true) {
+  if (route) { route = null; drawRoute(); }
+  current = p;
+  const saved = data.places.includes(p);
+  const away = me ? `A ${km(meters([me.lon, me.lat], [p.lon, p.lat]))} en línea recta` : '';
+  openSheet('place', `${head(p.name, p.address || away)}
+    ${saved ? `<p>${esc(CATS[p.cat][0])}${p.note ? `: ${esc(p.note)}` : ''}</p>` : ''}
+    ${p.hours ? `<p>Horario: ${esc(p.hours)}</p>` : ''}
+    <div class="row"><button class="btn main grow" id="go">Cómo llegar</button>
+    <button class="btn grow" id="keep">${saved ? 'Editar' : 'Guardar'}</button></div>
+    <div class="row">${p.phone ? '<button class="btn grow" id="phone">Llamar</button>' : ''}
+    <button class="btn grow" id="share">Compartir</button><button class="btn grow" id="gmaps">Ver en Google Maps</button></div>
+    ${p.parked ? '<div class="row"><button class="btn danger" id="unpark">Quitar el coche del mapa</button></div>' : ''}`);
+  if (p.phone) on('phone', () => Native.call(p.phone));
+  on('share', () => Native.share(`${p.name}\nhttps://www.google.com/maps/search/?api=1&query=${p.lat},${p.lon}`));
+  if (p.parked) on('unpark', () => { data.car = null; save(); drawPlaces(); closeSheet(); });
+  on('go', () => startRoute(p));
+  on('keep', () => editPlace(p));
+  on('gmaps', () => Native.openMaps(`search/?api=1&query=${p.lat},${p.lon}`));
+  if (selected) { selected.remove(); selected = null; }
+  if (!saved && !p.parked) {
+    selected = new maplibregl.Marker({ element: element('pin sel', '#c9211b'), anchor: 'bottom' })
+      .setLngLat([p.lon, p.lat]).addTo(map);
+  }
+  if (move) {
+    setFollow(false);
+    map.easeTo({ center: [p.lon, p.lat], zoom: Math.max(map.getZoom(), 14), offset: [0, -$('sheet').offsetHeight / 2] });
+  }
+}
+
+function editPlace(p) {
+  const saved = data.places.includes(p);
+  let cat = p.cat || 'fav';
+  openSheet('edit', `${head(saved ? 'Editar sitio' : 'Guardar sitio')}
+    <label>Nombre<input id="name" value="${esc(p.name)}" maxlength="80"></label>
+    <div class="row">${Object.entries(CATS).map(([k, [name, color]]) =>
+      `<button class="pick" data-cat="${k}"><span class="dot" style="--c:${color}">${icon(k)}</span>${name}</button>`).join('')}</div>
+    <label>Nota<textarea id="note" rows="2" maxlength="500">${esc(p.note || '')}</textarea></label>
+    <div class="row"><button class="btn grow" id="home">Es mi casa</button><button class="btn grow" id="work">Es mi trabajo</button></div>
+    <div class="row"><button class="btn main grow" id="ok">Guardar</button>
+    ${saved ? '<button class="btn danger" id="del">Borrar</button>' : ''}</div>`);
+  for (const [k, n] of [['home', 'Casa'], ['work', 'Trabajo']]) {
+    on(k, () => {
+      data[k] = { name: n, address: p.address || p.name, lat: p.lat, lon: p.lon };
+      save();
+      drawChips();
+      closeSheet();
+      toast(`${n}: guardado`);
+    });
+  }
+  const buttons = [...document.querySelectorAll('[data-cat]')];
+  const mark = () => buttons.forEach(b => {
+    b.classList.toggle('on', b.dataset.cat === cat);
+    b.setAttribute('aria-pressed', b.dataset.cat === cat);
+  });
+  buttons.forEach(b => { b.onclick = () => { cat = b.dataset.cat; mark(); }; });
+  mark();
+  on('ok', () => {
+    p.name = $('name').value.trim() || p.name;
+    p.note = $('note').value.trim();
+    p.cat = cat;
+    if (!saved) data.places.push(p);
+    save();
+    drawPlaces();
+    showPlace(p, false);
+    toast('Sitio guardado');
+  });
+  if (saved) {
+    let sure = false;
+    on('del', () => {
+      if (!sure) { sure = true; $('del').textContent = 'Toca otra vez para borrar'; return; }
+      data.places.splice(data.places.indexOf(p), 1);
+      save();
+      drawPlaces();
+      closeSheet();
+      toast('Sitio borrado');
+    });
+  }
+}
+
+const placeRow = (name, sub, color, kind) => `<button class="item">
+  <span class="dot${color ? '' : ' plain'}" style="--c:${color || 'var(--fill)'}">${icon(kind || 'other')}</span><span><b>${esc(name)}</b>${sub ? `<small>${esc(sub)}</small>` : ''}</span></button>`;
+
+function showSaved() {
+  if (route) { route = null; drawRoute(); }
+  const list = [...data.places].sort((a, b) => a.name.localeCompare(b.name, 'es'));
+  openSheet('saved', head('Mis sitios', list.length ? '' :
+    'Aún no has guardado ninguno. Búscalo o mantén pulsado el mapa, y toca Guardar.')
+    + `<div class="list">${list.map(p => placeRow(p.name, p.note || CATS[p.cat][0], CATS[p.cat][1], p.cat)).join('')}</div>`);
+  document.querySelectorAll('#sheet .item').forEach((b, i) => { b.onclick = () => showPlace(list[i]); });
+}
+
+let speakers = []; // Voces de España que tiene el móvil.
+function showMenu() {
+  if (route) { route = null; drawRoute(); }
+  openSheet('menu', `${head('Ajustes')}
+    <label>Mapa</label><div class="row">${[['normal', 'Normal'], ['oeste', 'Salvaje Oeste']]
+      .map(([k, n]) => `<button class="pick ${data.map === k ? 'on' : ''}" data-map="${k}">${n}</button>`).join('')}</div>
+    ${isOeste() ? `<label>Tu flecha</label><div class="row">${[['coach', 'Carruaje'], ['compass', 'Brújula'], ['ink', 'Punta de tinta']]
+      .map(([k, n]) => `<button class="pick arrow ${data.arrow === k ? 'on' : ''}" data-arrow="${k}">${ARROWS[k]}${n}</button>`).join('')}</div>` : ''}
+    <label>Voz</label><div class="row">${['', ...speakers].map((k, i) => `<button class="pick ${(data.speaker || '') === k ? 'on' : ''}" data-speaker="${esc(k)}">${k ? `Voz ${i}` : 'Google'}</button>`).join('')}</div>
+    <label>Aspecto</label><div class="row">${[['auto', 'Como el móvil'], ['light', 'Claro'], ['dark', 'Oscuro']]
+      .map(([k, n]) => `<button class="pick ${data.theme === k ? 'on' : ''}" data-theme="${k}">${n}</button>`).join('')}</div>
+    <label>Tamaño</label><div class="row">${[['small', 'Pequeño'], ['normal', 'Normal'], ['large', 'Grande']]
+      .map(([k, n]) => `<button class="pick ${(data.size || 'small') === k ? 'on' : ''}" data-size="${k}">${n}</button>`).join('')}</div>
+    <label for="key">Tráfico</label>
+    ${Traffic.hasKey() ? `<div class="row"><button class="pick ${Traffic.on() ? 'on' : ''}" id="tron">Activado</button><button class="pick ${Traffic.on() ? '' : 'on'}" id="troff">Desactivado</button>
+      <button class="btn danger" id="keydel">Quitar la clave</button></div>`
+      : `<p>Pega aquí tu clave gratuita de TomTom. Se queda en tu móvil.</p>
+      <div class="row"><input id="key" type="password" autocomplete="off" placeholder="Clave de TomTom"><button class="btn main" id="keyok">Guardar</button></div>`}
+    <label>Al acercarte a un radar</label><div class="row">${[['over', 'Hablar solo si corro'], ['never', 'Solo sonido'], ['always', 'Hablar siempre']]
+      .map(([k, n]) => `<button class="pick ${(data.radarVoice || 'over') === k ? 'on' : ''}" data-radar="${k}">${n}</button>`).join('')}</div>
+    <label>Android Auto</label><p>${Native.carReady() ? 'Lista para el coche. Conecta el móvil y busca Mi Mapa en la pantalla.' : 'Falta la marca de Google Play, así que el coche no la enseñará. Instala este mismo APK con UnknownAuto.'}</p>
+    <label>Radares</label><p>${radars.length ? `${radars.length.toLocaleString('es')} radares fijos y de tramo de España. La lista se actualiza cada semana. Puede faltar alguno.`
+      : 'Aún no se ha descargado la lista.'}</p>
+    <div class="row"><button class="btn" id="refresh">Actualizar radares</button></div>
+    <label>Actualizaciones</label><p>${versionText()}</p>
+    <div class="row"><button class="btn" id="update">Buscar novedades</button></div>
+    <label>Créditos</label><p class="credits">Mapa: <a href="https://www.openstreetmap.org/copyright">© colaboradores de OpenStreetMap</a>, <a href="https://openfreemap.org">OpenFreeMap</a> y <a href="https://www.openmaptiles.org/">© OpenMapTiles</a>.
+    Relieve: <a href="https://mapterhorn.com/attribution">© Mapterhorn</a>. Tráfico: © TomTom. Rutas: OSRM (FOSSGIS). Buscador: Photon. Radares: DGT y OpenStreetMap.</p>`);
+  document.querySelectorAll('[data-theme]').forEach(b => {
+    b.onclick = () => { data.theme = b.dataset.theme; save(); app.onTheme(); showMenu(); };
+  });
+  document.querySelectorAll('[data-map]').forEach(b => {
+    b.onclick = () => {
+      if (data.map === b.dataset.map) return;
+      data.map = b.dataset.map;
+      save();
+      redress();
+      showMenu();
+    };
+  });
+  document.querySelectorAll('#sheet [data-size]').forEach(b => { b.onclick = () => { data.size = b.dataset.size; save(); dress(); showMenu(); }; });
+  document.querySelectorAll('#sheet [data-radar]').forEach(b => { b.onclick = () => { data.radarVoice = b.dataset.radar; save(); showMenu(); }; });
+  document.querySelectorAll('[data-arrow]').forEach(b => {
+    b.onclick = () => { data.arrow = b.dataset.arrow; save(); drawArrow(); showMenu(); };
+  });
+  const traffic = value => () => { data.traffic = value; save(); map.setStyle(styleNow(), { diff: false }); showMenu(); };
+  if ($('tron')) {
+    on('tron', traffic(true));
+    on('troff', traffic(false));
+    on('keydel', () => { Traffic.setKey(''); map.setStyle(styleNow(), { diff: false }); showMenu(); });
+  }
+  if ($('keyok')) {
+    on('keyok', () => {
+      const value = $('key').value.trim();
+      if (!value) return;
+      $('keyok').textContent = 'Probando…';
+      Traffic.setKey(value);
+      // Ruta corta de prueba, para saber si la clave vale.
+      Traffic.routes({ lat: 40.4168, lon: -3.7038 }, { lat: 40.4233, lon: -3.6925 }, null).then(() => {
+        data.traffic = true;
+        save();
+        map.setStyle(styleNow(), { diff: false });
+        showMenu();
+        toast('Tráfico activado');
+      }).catch(e => {
+        Traffic.setKey('');
+        if ($('keyok')) $('keyok').textContent = 'Guardar';
+        toast([401, 403].includes(e.status) ? 'TomTom no acepta esa clave. Cópiala otra vez, entera.'
+          : e.status === 429 ? 'TomTom dice que has llegado al límite gratis. Prueba mañana.' : 'No se ha podido comprobar la clave. Revisa la conexión.');
+      });
+    });
+  }
+  document.querySelectorAll('#sheet [data-speaker]').forEach(b => {
+    b.onclick = () => {
+      data.speaker = b.dataset.speaker;
+      save();
+      document.querySelectorAll('#sheet [data-speaker]').forEach(x => x.classList.toggle('on', x === b));
+      Native.sound(data.map, voicePack(), data.speaker);
+    };
+  });
+  if (!speakers.length) Native.voices();
+  on('update', () => { $('update').textContent = 'Buscando…'; Native.update(true); });
+  on('refresh', () => { Native.refreshRadars(true); toast('Descargando radares. Puede tardar un minuto.'); });
+}
+
+// ---- Actualizaciones ----
+
+function versionText() {
+  const [apk, web] = Native.version().split('|');
+  const day = new Date(web * 1000).toLocaleString('es', { day: 'numeric', month: 'long', hour: '2-digit', minute: '2-digit' });
+  return `App ${esc(apk)}, con las novedades del ${day}. Los temas y el mapa se ponen al día solos al abrirla.`;
+}
+
+let offerTimer;
+/** Aviso con un botón, para cosas que se pueden dejar para luego. */
+function offer(text, button, action, seconds) {
+  $('faster').innerHTML = `<span>${esc(text)}</span><button class="btn">${button}</button>`;
+  $('faster').hidden = false;
+  $('faster').lastChild.onclick = () => { $('faster').hidden = true; action(); };
+  clearTimeout(offerTimer);
+  offerTimer = setTimeout(() => { $('faster').hidden = true; }, seconds * 1000);
+}
+
+// ---- Buscador ----
+
+function describe(f) {
+  const p = f.properties;
+  const street = [p.street, p.housenumber].filter(Boolean).join(' ');
+  const name = p.name || street || p.city || 'Sin nombre';
+  const address = [...new Set([street, p.city || p.county, p.state, p.country])]
+    .filter(x => x && x !== name).join(', ');
+  return { name, address, lat: f.geometry.coordinates[1], lon: f.geometry.coordinates[0] };
+}
+
+let searchTimer, searchTurn = 0;
+function search(text) {
+  const turn = ++searchTurn;
+  const mine = data.places.filter(p => p.name.toLowerCase().includes(text.toLowerCase())).slice(0, 3);
+  const c = map.getCenter();
+  $('results').hidden = false;
+  if (!$('results').childElementCount) $('results').innerHTML = '<p>Buscando…</p>';
+  get(`https://photon.komoot.io/api/?q=${encodeURIComponent(text)}&limit=8&lat=${c.lat.toFixed(3)}&lon=${c.lng.toFixed(3)}`)
+    .then(r => ({ list: r.features.map(describe) }), () => ({ list: [], error: true }))
+    .then(({ list, error }) => {
+      if (turn !== searchTurn) return;
+      const all = [...mine, ...list];
+      $('results').innerHTML = mine.map(p => placeRow(p.name, 'Guardado', CATS[p.cat][1], p.cat)).join('')
+        + list.map(p => placeRow(p.name, p.address)).join('')
+        + (error ? '<p>No se ha podido buscar. Comprueba la conexión.</p>' : all.length ? '' : '<p>No he encontrado nada con ese nombre.</p>');
+      document.querySelectorAll('#results .item').forEach((b, i) => {
+        b.onclick = () => { $('q').value = all[i].name; closeResults(); remember(all[i]); showPlace(all[i]); };
+      });
+    });
+}
+
+function remember(p) {
+  if (data.places.includes(p)) return;
+  data.recent = [p, ...data.recent.filter(r => r.lat !== p.lat || r.lon !== p.lon)].slice(0, 6);
+  save();
+}
+
+$('q').addEventListener('focus', () => {
+  if ($('q').value.trim() || !data.recent.length) return;
+  $('results').hidden = false;
+  $('results').innerHTML = data.recent.map(p => placeRow(p.name, p.address || 'Reciente')).join('');
+  document.querySelectorAll('#results .item').forEach((b, i) => { b.onclick = () => { closeResults(); showPlace(data.recent[i]); }; });
+});
+
+function closeResults() {
+  searchTurn++;
+  clearTimeout(searchTimer);
+  $('results').hidden = true;
+  $('results').innerHTML = '';
+  $('q').blur();
+}
+
+$('q').addEventListener('input', () => {
+  const text = $('q').value.trim();
+  $('clear').hidden = !$('q').value;
+  clearTimeout(searchTimer);
+  if (text.length < 3) { searchTurn++; $('results').hidden = true; $('results').innerHTML = ''; return; }
+  searchTimer = setTimeout(() => search(text), 450);
+});
+$('searchbar').addEventListener('submit', e => {
+  e.preventDefault();
+  clearTimeout(searchTimer);
+  const text = $('q').value.trim();
+  if (text) search(text);
+});
+on('clear', () => { $('q').value = ''; $('clear').hidden = true; closeResults(); });
+
+// ---- Rutas ----
+
+function startRoute(to) {
+  if (!me) {
+    toast('Buscando tu ubicación. Prueba otra vez en unos segundos.');
+    Native.locate();
+    return;
+  }
+  const guiding = Boolean(route && route.guiding);
+  route = { to, options: [], index: 0, guiding };
+  loadRoute(true);
+}
+
+function loadRoute(fit) {
+  const r = route;
+  const profile = data.profile;
+  r.loading = true;
+  r.error = false;
+  showRoute();
+  const from = { ...me };
+  findRoutes(from, r.to, profile).then(options => {
+    if (route !== r || data.profile !== profile) return;
+    r.loading = false;
+    r.options = options;
+    r.factor = 1;
+    r.checked = Date.now();
+    r.options.forEach(o => { o.radars = profile === 'car' ? radarsOn(o.geometry.coordinates) : 0; });
+    r.index = 0;
+    if (options.some(o => o.unsure)) toast('Ahora mismo no puedo asegurar que evite los peajes.');
+    drawRoute();
+    // En el coche nuevo, Android Auto enseña las rutas para elegir. Si solo hay una, en marcha.
+    if (r.auto && r.options.length > 1 && Native.routes) {
+      r.auto = false;
+      showRoute();
+      showAll();
+      Native.routes(JSON.stringify(r.options.map(o => ({ seconds: Math.round(o.duration), meters: Math.round(o.distance), via: o.via, toll: o.tolls ? o.tolls.length > 0 : null, radars: o.radars, live: Boolean(o.live) }))));
+      return;
+    }
+    if ((r.guiding || r.auto) && r.options.length) {
+      guide();
+      if (r.auto) Native.drive(true);
+      r.auto = false;
+    }
+    showRoute();
+    if (fit && r.options.length) showAll();
+  }).catch(() => {
+    if (route !== r || data.profile !== profile) return;
+    r.loading = false;
+    r.error = true;
+    showRoute();
+  });
+}
+
+/** Encaja todas las rutas en pantalla. */
+function showAll() {
+  setFollow(false);
+  const b = new maplibregl.LngLatBounds();
+  route.options.forEach(o => o.geometry.coordinates.forEach(c => b.extend(c)));
+  map.fitBounds(b, { bearing: 0, pitch: 0, padding: IN_CAR ? { top: 40, left: area[0] + 40, right: innerWidth - area[2] + 40, bottom: innerHeight - area[3] + 40 }
+    : { top: 90, left: 40, right: 80, bottom: Math.min(innerHeight * .55, $('sheet').offsetHeight) + 30 } });
+}
+
+/** Etiquetas sobre el mapa: lo que tarda cada ruta y dónde empieza un peaje. */
+let routeTags = [];
+function drawTags() {
+  routeTags.forEach(m => m.remove());
+  routeTags = [];
+  if (!route || !route.options.length) return;
+  const add = (cls, html, at, anchor) => routeTags.push(new maplibregl.Marker({ element: Object.assign(document.createElement('div'), { className: cls, innerHTML: html }), anchor }).setLngLat(at).addTo(map));
+  const now = route.options[route.index];
+  (now.tolls || []).forEach(at => add('tollpin', '€', at, 'center'));
+  if (route.guiding || route.options.length < 2) return;
+  route.options.forEach((o, i) => {
+    // En el punto más alejado de las demás, para que se vea de quién es.
+    const line = o.geometry.coordinates;
+    let best = line[line.length >> 1], far = -1;
+    for (let k = 1; k < 20; k++) {
+      const p = line[Math.floor(k * (line.length - 1) / 20)];
+      const d = Math.min(...route.options.map((x, j) => (j === i ? Infinity : toLine(p[0], p[1], x.geometry.coordinates))));
+      if (d > far) { far = d; best = p; }
+    }
+    add(`tag${i === route.index ? ' on' : ''}`, `${time(o.duration)}${o.tolls && o.tolls.length ? ' <i>€</i>' : ''}`, best, 'bottom');
+    routeTags[routeTags.length - 1].getElement().onclick = e => { e.stopPropagation(); choose(i); };
+  });
+}
+function choose(i) { route.index = i; drawRoute(); showRoute(); }
+
+const osrm = (profile, points, extra) => get(`https://routing.openstreetmap.de/routed-${profile}/route/v1/driving/`
+  + `${points.map(p => `${p[0].toFixed(6)},${p[1].toFixed(6)}`).join(';')}?overview=full&geometries=geojson&steps=true${extra}`).then(j => j.routes || []);
+
+/** ¿Van por el mismo sitio? Se comparan 30 puntos de una con la línea de la otra. */
+function sameWay(line, other) {
+  let far = 0;
+  for (let i = 0; i < 30; i++) {
+    const p = line[Math.floor(i * (line.length - 1) / 29)];
+    if (toLine(p[0], p[1], other) > 100) far++;
+  }
+  return far <= 2;
+}
+
+/** Rutas con sus indicaciones, de la más rápida a la más lenta. En coche, TomTom decide según el tráfico y OSRM pone los giros. */
+async function findRoutes(from, to, profile) {
+  const ends = [[from.lon, from.lat], [to.lon, to.lat]], car = profile === 'car', free = car && data.noTolls;
+  const live = car && Traffic.on()
+    ? Traffic.routes(from, to, from.speed > 3 ? from.bearing : null, free).catch(() => null) : Promise.resolve(null);
+  // No todos los servidores saben evitar peajes: si este no sabe, se pide la normal y luego se avisa.
+  const basic = free ? osrm(profile, ends, '&alternatives=3&exclude=toll').then(x => (x.length ? x : Promise.reject(new Error('vacío'))))
+    .catch(() => osrm(profile, ends, '&alternatives=3').then(x => x.map(o => ({ ...o, unsure: true })))) : osrm(profile, ends, '&alternatives=3');
+  const [plain, busy] = await Promise.all([basic.catch(e => { if (car && Traffic.on()) return []; throw e; }), live]);
+  if (!busy || !busy.length) {
+    if (!plain.length) throw new Error('sin rutas');
+    return tidy(plain);
+  }
+  const found = await Promise.all(busy.map(async t => {
+    const o = plain.find(x => sameWay(t.line, x.geometry.coordinates) && sameWay(x.geometry.coordinates, t.line)) || await along(t, ends);
+    return o && { ...o, unsure: false, base: o.duration, duration: t.seconds, distance: t.meters, delay: t.delay, jams: t.jams, tolls: t.tolls, live: true };
+  }));
+  const out = found.filter(Boolean);
+  if (!out.length && !plain.length) throw new Error('sin rutas');
+  return tidy(out.length ? out : plain);
+}
+
+/** Las tres mejores y distintas, con el nombre de por dónde va cada una. */
+function tidy(list) {
+  const out = [];
+  for (const o of [...list].sort((a, b) => a.duration - b.duration)) {
+    if (out.length < 3 && !out.some(x => sameWay(o.geometry.coordinates, x.geometry.coordinates) && sameWay(x.geometry.coordinates, o.geometry.coordinates))) out.push(o);
+  }
+  const roads = out.map(o => {
+    const sum = new Map();
+    for (const s of o.legs[0].steps) {
+      const w = Signs.roadOf(s), name = w.ref || w.name;
+      if (name) sum.set(name, (sum.get(name) || 0) + s.distance);
+    }
+    return sum;
+  });
+  out.forEach((o, i) => {
+    const mine = [...roads[i]].sort((a, b) => b[1] - a[1]);
+    // Lo que la distingue de las otras; si no hay nada, las más largas.
+    const own = mine.filter(([n, d]) => roads.every((x, j) => j === i || (x.get(n) || 0) < d * .5)).slice(0, 2);
+    o.via = (own.length ? own : mine.slice(0, 2)).map(x => (Signs.isRoad(x[0]) ? `la ${x[0]}` : x[0])).join(' y ');
+  });
+  return out;
+}
+
+/** Pide a OSRM la ruta de TomTom, obligándole a pasar por puntos intermedios. Si no sale igual, prueba con más y con menos. */
+async function along(t, ends) {
+  const n = Math.min(12, Math.max(3, Math.round(t.meters / 4000)));
+  for (const [points, turned] of [[n, true], [24, true], [n, false], [5, false]]) {
+    const o = await through(t, ends, points, turned).catch(() => null);
+    if (o) return o;
+  }
+  return null;
+}
+
+async function through(t, ends, n, turned) {
+  const via = [], bearings = ['0,180'], path = new Trail(t.line);
+  for (let i = 1; i <= n; i++) {
+    const d = path.total * i / (n + 1);
+    via.push(path.at(d));
+    bearings.push(`${Math.round(path.heading(d)) % 360},40`);
+  }
+  bearings.push('0,180');
+  const [o] = await osrm('car', [ends[0], ...via, ends[1]], `&continue_straight=true${turned ? `&bearings=${bearings.join(';')}` : ''}`);
+  // Si el resultado da rodeos o va por otro lado, algún punto ha caído en otra vía y no sirve.
+  if (!o || Math.abs(o.distance - t.meters) > t.meters * .05 + 150 || !sameWay(o.geometry.coordinates, t.line)) return null;
+  const steps = [];
+  o.legs.forEach((leg, i) => leg.steps.forEach(s => {
+    const joint = (s.maneuver.type === 'depart' && i > 0) || (s.maneuver.type === 'arrive' && i < o.legs.length - 1);
+    if (joint) {
+      steps[steps.length - 1].distance += s.distance;
+      steps[steps.length - 1].duration += s.duration;
+    } else steps.push({ ...s });
+  }));
+  return { ...o, legs: [{ steps }] };
+}
+
+/** En marcha: cada 3 minutos se mira el tráfico, se corrige la llegada y se avisa si otra ruta gana claramente. */
+let carScreen = false;
+const leads = () => IN_CAR || !carScreen;
+function checkTraffic() {
+  const r = route;
+  if (!r || !leads() || !r.guiding || r.loading || !byCar || !me || !Traffic.on() || Date.now() - r.checked < 180000) return;
+  r.checked = Date.now();
+  const from = { ...me };
+  Traffic.routes(from, r.to, from.speed > 3 ? from.bearing : null, data.noTolls).then(busy => {
+    if (route !== r || !r.guiding || r.loading || !busy.length || !r.raw) return;
+    const line = r.options[r.index].geometry.coordinates;
+    const mine = busy.find(t => sameWay(t.line, line));
+    const best = busy.reduce((a, b) => (b.seconds < a.seconds ? b : a));
+    if (mine) {
+      r.factor = mine.seconds / Math.max(1, r.raw);
+      r.options[r.index].jams = mine.jams;
+      drawRoute();
+      showEta();
+      const gain = mine.seconds - best.seconds;
+      if (best !== mine && gain >= 120 && gain > mine.seconds * .08) offerFaster(gain);
+    }
+  }).catch(() => {});
+}
+
+function offerFaster(gain) {
+  const text = `Hay una ruta ${time(gain)} más rápida`;
+  Native.say(`${text.replace(/ min\b/, ' minutos')} por el tráfico.`, 'faster');
+  offer(text, 'Cambiar', () => { if (route && route.guiding) loadRoute(false); }, 25);
+}
+
+let trail = null, trailOf = null, nearEnd = 0, onRoad = false;
+const lineOf = (id, coords) => {
+  const source = map.getSource(id);
+  if (source) source.setData(coords.length > 1 ? { type: 'Feature', properties: {}, geometry: { type: 'LineString', coordinates: coords } } : empty);
+};
+
+function drawRoute() {
+  const o = route && route.options[route.index];
+  if (!o) trail = trailOf = null;
+  else if (trailOf !== o) {
+    trailOf = o;
+    trail = new Trail(o.geometry.coordinates);
+    if (me) { const p = trail.locate(me.lon, me.lat); if (p.off < 50) trail.d = p.d; }
+  }
+  nearEnd = 0;
+  drawTrail();
+  drawJams();
+  drawTags();
+  const source = map.getSource('route');
+  if (source) {
+    source.setData({ type: 'FeatureCollection', features: !route ? [] : route.options.map((x, i) => ({ type: 'Feature', properties: { index: i }, geometry: x.geometry }))
+      .filter(f => f.properties.index !== route.index && !route.guiding) });
+  }
+}
+
+/** Solo lo que queda por delante. */
+function drawTrail() {
+  if (!trail) { lineOf('near', []); lineOf('far', []); return; }
+  if (nearEnd - trail.d < 400 && nearEnd < trail.total) {
+    nearEnd = Math.min(trail.total, trail.d + 1500);
+    lineOf('far', trail.slice(nearEnd, trail.total));
+  }
+  lineOf('near', trail.slice(trail.d, nearEnd));
+}
+
+function drawJams() {
+  const source = map.getSource('jams');
+  if (!source) return;
+  const o = trail && route && route.options[route.index];
+  const features = [];
+  for (const j of (o && o.jams) || []) {
+    if (j.of !== trail) { // Se pasa a metros de nuestra línea una sola vez.
+      j.of = trail;
+      j.a = trail.project(...j.line[0]).d;
+      j.b = trail.project(...j.line[j.line.length - 1]).d;
+    }
+    const line = trail.slice(Math.max(j.a, trail.d), j.b);
+    if (line.length > 1) features.push({ type: 'Feature', properties: { size: j.size }, geometry: { type: 'LineString', coordinates: line } });
+  }
+  source.setData({ type: 'FeatureCollection', features });
+}
+
+// ---- Movimiento suave entre un GPS y el siguiente ----
+
+let glide = null, lastDraw = 0;
+function slideTo(lon, lat) {
+  const p = trail && trail.locate(lon, lat);
+  onRoad = Boolean(p && p.off < 35);
+  const from = meMarker.getLngLat();
+  const to = onRoad ? trail.at(p.d) : [lon, lat];
+  const jump = !from || document.hidden || meters([from.lng, from.lat], to) > 250;
+  const idle = glide === null;
+  glide = { t: performance.now(), ms: jump ? 0 : 1000, from: jump ? to : [from.lng, from.lat], to, d0: onRoad ? trail.d : 0, d1: onRoad ? p.d : 0, trail: onRoad ? trail : null };
+  if (jump || idle) slide(performance.now());
+  if (onRoad && Math.random() < .34) drawJams();
+  return to;
+}
+
+function slide(now) {
+  if (!glide) return;
+  const k = glide.ms ? Math.max(0, Math.min(1, (now - glide.t) / glide.ms)) : 1;
+  let at = [glide.from[0] + (glide.to[0] - glide.from[0]) * k, glide.from[1] + (glide.to[1] - glide.from[1]) * k];
+  if (glide.trail && glide.trail === trail) {
+    trail.d = Math.max(0, glide.d0 + (glide.d1 - glide.d0) * k);
+    if (Math.abs(glide.d1 - glide.d0) < 250) at = trail.at(trail.d);
+    if (now - lastDraw > 90 || k === 1) { lastDraw = now; drawTrail(); }
+  }
+  meMarker.setLngLat(at);
+  if (k < 1) requestAnimationFrame(slide);
+  else glide = null;
+}
+
+/** Rumbo: el de la carretera si vas por la ruta, que es más estable que el del GPS. */
+const facing = () => (onRoad && trail && me && me.speed > 1 ? trail.heading(trail.d + 10) : me && me.bearing);
+
+/** Clave de la frase grabada de cada maniobra. */
+function cueOf(m) {
+  const side = /left/.test(m.modifier || '') ? 'left' : 'right';
+  switch (m.type) {
+    case 'depart': return 'depart';
+    case 'arrive': return 'arrived';
+    case 'roundabout': case 'rotary': return m.exit && m.exit <= 8 ? `round${m.exit}` : m.exit ? '' : 'round';
+    case 'on ramp': return `on${side}`;
+    case 'off ramp': return `off${side}`;
+    case 'fork': return m.modifier === 'straight' ? 'straight' : `fork${side}`;
+    case 'merge': return 'merge';
+    case 'new name': return 'cont';
+    default: return { left: 'left', right: 'right', 'slight left': 'sleft', 'slight right': 'sright', 'sharp left': 'hleft', 'sharp right': 'hright', straight: 'straight', uturn: 'uturn' }[m.modifier] || 'cont';
+  }
+}
+
+/** Pasos que merece la pena decir, con los metros desde la salida y su cartel. */
+function guideSteps(o) {
+  const out = [], list = o.legs[0].steps;
+  let at = 0;
+  const slow = o.base ? o.duration / o.base : 1; // El tráfico alarga los tiempos de OSRM.
+  list.forEach((s, i) => {
+    const m = s.maneuver, seconds = (s.duration || 0) * slow;
+    if (!out.length || Signs.needed(s, list[i - 1])) {
+      const sign = Signs.read(s, Signs.ahead(list, i), list[i - 1]);
+      out.push({ at, seconds, text: sign.say, cue: cueOf(m), type: m.type, modifier: m.modifier || 'straight', sign });
+    } else {
+      const last = out[out.length - 1], road = Signs.roadOf(s);
+      last.seconds += seconds;
+      // Por dónde se va de verdad: lo que dure más de este tramo.
+      if (s.distance > (last.longest || 0)) { last.longest = s.distance; last.sign.road = road; }
+    }
+    if (out[out.length - 1].longest === undefined) out[out.length - 1].longest = s.distance;
+    at += s.distance;
+  });
+  for (const x of out) { x.road = x.sign.road.say; delete x.longest; }
+  return out;
+}
+
+function guide() {
+  const o = route.options[route.index];
+  route.guiding = true;
+  route.steps = guideSteps(o);
+  route.left = { seconds: o.duration, meters: o.distance };
+  route.id = `${Date.now()}-${Math.random()}`;
+  const { geometry, duration, distance, delay, live, base } = o;
+  Native.nav(JSON.stringify({
+    id: route.id, to: { name: route.to.name, lat: route.to.lat, lon: route.to.lon }, line: geometry.coordinates, steps: route.steps, car: data.profile === 'car',
+    option: { duration, distance, delay, live, base, tolls: route.options[route.index].tolls, jams: (o.jams || []).map(j => ({ size: j.size, line: j.line })) },
+  }));
+}
+
+const LANES = {
+  straight: 'M12 21V4M7 9l5-5 5 5', right: 'M8 21v-7a4 4 0 0 1 4-4h7M15 5.500L19.500 10 15 14.500', slight: 'M9 21v-8l7-8M10 5h6.500v6.500', uturn: 'M8 21V9a4 4 0 0 1 8 0v7M12.500 12.500L16 16l3.500-3.500',
+};
+function laneIcon([valid, way]) {
+  const d = way === 'uturn' ? LANES.uturn : /slight/.test(way) ? LANES.slight : /left|right/.test(way) ? LANES.right : LANES.straight;
+  return `<svg viewBox="0 0 24 24" class="${valid ? 'yes' : ''}"><path d="${d}"${/left/.test(way) ? ' transform="matrix(-1 0 0 1 24 0)"' : ''}/></svg>`;
+}
+
+/** El cartel de la próxima maniobra: distancia, qué hacer, salida, carreteras, pueblos y carriles. */
+let turnShown = '';
+function hideTurn() { $('turn').hidden = $('road').hidden = true; turnShown = ''; }
+function showTurn(nav) {
+  const steps = route.steps, i = Math.min(nav.step, steps.length - 1), step = steps[i], sign = step.sign || { act: step.text, refs: [], to: [] };
+  const after = steps[i + 1];
+  $('turndist').textContent = route.loading ? 'Recalculando…' : km(nav.toStep);
+  const near = nav.toStep < 2500;
+  const then = near && after && after.at - step.at < 1000 ? after : null;
+  const lanes = near && nav.toStep < 1500 && sign.lanes;
+  const key = `${route.id}|${i}|${Boolean(then)}|${Boolean(lanes)}|${isOeste()}`;
+  if (key === turnShown) return;
+  turnShown = key;
+  $('turnicon').innerHTML = turnIcon(step);
+  const arrive = step.type === 'arrive';
+  $('turntext').innerHTML = arrive ? `<strong>Llegada</strong><em>${esc(route.to.name)}</em>`
+    : `<strong>${esc(sign.act)}${sign.exit ? ` <span class="exit">${esc(sign.exit)}</span>` : ''}</strong>`
+      + (sign.refs.length ? `<span class="roads">${sign.refs.map(Signs.chip).join('')}</span>` : '')
+      + (sign.to.length || sign.street ? `<em>${esc(sign.to.length ? sign.to.join(' / ') : sign.street)}</em>` : '');
+  $('lanes').innerHTML = lanes ? lanes.map(laneIcon).join('') : '';
+  $('lanes').hidden = !lanes;
+  $('then').hidden = !then;
+  if (then) $('then').innerHTML = `<span>Luego</span><svg viewBox="0 0 24 24">${turnIcon(then)}</svg><span>${then.sign && then.sign.round ? `${then.sign.round}.ª salida` : ''}</span>`;
+  // Por dónde vas ahora mismo.
+  const road = i > 0 && steps[i - 1].sign && steps[i - 1].sign.road;
+  $('road').hidden = !road || !(road.ref || road.name);
+  if (road) $('road').innerHTML = (road.ref ? Signs.chip(road.ref) : '') + (road.name ? `<span>${esc(road.name)}</span>` : '');
+}
+
+function turnIcon(step) {
+  if (step.type === 'arrive') return '<path d="M12 21s-7-7-7-12a7 7 0 0 1 14 0c0 5-7 12-7 12z"/><circle cx="12" cy="9" r="2.200"/>';
+  if (/round|rotary/.test(step.type)) {
+    // Se entra por abajo y se gira hasta la salida, que apunta hacia donde sales.
+    const out = { 'sharp right': 40, right: 0, 'slight right': -45, straight: -90, 'slight left': -135, left: -180, 'sharp left': -220, uturn: -245 }[step.modifier] ?? -90;
+    const at = (deg, r) => [12 + r * Math.cos(deg * Math.PI / 180), 11.5 + r * Math.sin(deg * Math.PI / 180)].map(v => v.toFixed(1)).join(' ');
+    const tip = at(out, 10.5), [tx, ty] = tip.split(' ').map(Number), wing = d => `${(tx - 4 * Math.cos((out + d) * Math.PI / 180)).toFixed(1)} ${(ty - 4 * Math.sin((out + d) * Math.PI / 180)).toFixed(1)}`;
+    return `<circle cx="12" cy="11.500" r="4.600" opacity=".35"/><path d="M12 22.500V16.100A4.600 4.600 0 ${90 - out > 180 ? 1 : 0} 0 ${at(out, 4.6)}L${tip}M${wing(40)}L${tip}L${wing(-40)}"/>`;
+  }
+  const left = /left/.test(step.modifier);
+  const shape = step.modifier === 'uturn' ? 'M8 21V9a4 4 0 0 1 8 0v7M12.500 12.500L16 16l3.500-3.500'
+    : /slight/.test(step.modifier) || step.type === 'fork' && step.modifier !== 'straight' ? 'M9 21v-7l7-8M10.500 5H17v6.500'
+    : /sharp/.test(step.modifier) ? 'M8 21V6l9 9M17 8.500V15h-6.500'
+    : /left|right/.test(step.modifier) ? 'M7 21v-9a4 4 0 0 1 4-4h8M15 3.500L19.500 8 15 12.500' : 'M12 21V4M6.500 9.500L12 4l5.500 5.500';
+  return `<path d="${shape}"${left ? ' transform="matrix(-1 0 0 1 24 0)"' : ''}/>`;
+}
+
+const clock = s => new Date(Date.now() + s * 1000).toLocaleTimeString('es', { hour: '2-digit', minute: '2-digit' });
+
+const instruction = step => Signs.read(step).say;
+
+/** "Con peaje", "Sin peaje" o que no se sabe. Solo TomTom lo dice seguro. */
+const tollBadge = o => (o.tolls ? (o.tolls.length ? '<span class="badge toll">€ Con peaje</span>' : '<span class="badge free"><s>€</s> Sin peaje</span>')
+  : '<span class="badge">€ Peajes sin comprobar</span>');
+
+function wayCard(o, i) {
+  const best = route.options[0], extra = o.duration - best.duration;
+  const radar = o.radars ? `<span class="badge">${o.radars === 1 ? '1 radar' : `${o.radars} radares`}</span>` : '';
+  const jam = o.live && o.delay >= 60 ? `<span class="badge slow">Tráfico: +${time(o.delay)}</span>` : '';
+  return `<button class="way${i === route.index ? ' on' : ''}"><span class="when"><b>${time(o.duration)}</b><small>${km(o.distance)}</small></span>
+    <span class="how"><strong>${o.via ? `Por ${esc(o.via)}` : 'Ruta'}</strong><small>${i === 0 && route.options.length > 1 ? 'La más rápida · ' : extra >= 60 ? `${time(extra)} más · ` : ''}Llegas a las ${clock(o.duration)}</small>
+    <span class="badges">${data.profile === 'car' ? tollBadge(o) + jam + radar : ''}</span></span></button>`;
+}
+
+function showRoute() {
+  if (IN_CAR && !route.guiding && route.options.length > 1) { $('sheet').hidden = true; return; } // Se elige en el panel de Android Auto.
+  const o = route.options[route.index];
+  if (driving || (o && !o.legs)) { // Al volante, o copiada de la otra pantalla: solo lo justo.
+    openSheet('route', `<header><div><div class="big" id="eta"></div><p id="etato"></p></div>
+      <button class="btn stop" id="stop">Salir</button></header>`);
+    on('stop', () => Native.drive(false));
+    showEta();
+    return;
+  }
+  const from = selected;
+  selected = null; // Para que el destino siga marcado al cambiar de panel.
+  openSheet('route', `${head(route.to.name)}
+    <div class="row">${Object.entries(PROFILES).map(([k, [n]]) =>
+      `<button class="pick ${data.profile === k ? 'on' : ''}" data-profile="${k}">${n}</button>`).join('')}</div>
+    ${route.loading ? '<p style="margin-top:14px">Calculando la ruta…</p>'
+      : route.error || !o ? '<p style="margin-top:14px">No se ha podido calcular la ruta. Comprueba la conexión y prueba otra vez.</p>'
+      : `<div class="ways">${route.options.map((x, i) => wayCard(x, i)).join('')}</div>`}
+    ${data.profile === 'car' ? `<button class="switch${data.noTolls ? ' on' : ''}" id="tolls" role="switch" aria-checked="${Boolean(data.noTolls)}"><span class="euro">€</span><span>Evitar peajes</span><i></i></button>` : ''}
+    <div class="row">${o ? '<button class="btn main grow" id="begin">Iniciar</button>' : ''}
+      <button class="btn grow" id="nav">Google Maps</button></div>
+    ${o ? `<details><summary>Ver los pasos</summary><ol>${o.legs[0].steps.map(s => `<li><span>${esc(instruction(s))}</span><span>${s.distance ? km(s.distance) : ''}</span></li>`).join('')}</ol></details>` : ''}`);
+  selected = from;
+  document.querySelectorAll('[data-profile]').forEach(b => {
+    b.onclick = () => {
+      if (data.profile === b.dataset.profile && !route.error) return;
+      data.profile = b.dataset.profile;
+      save();
+      route.options = [];
+      drawRoute();
+      loadRoute(true);
+    };
+  });
+  document.querySelectorAll('.way').forEach((b, i) => { b.onclick = () => choose(i); });
+  if ($('tolls')) {
+    on('tolls', () => {
+      data.noTolls = !data.noTolls;
+      save();
+      route.options = [];
+      drawRoute();
+      loadRoute(true);
+    });
+  }
+  if ($('begin')) on('begin', () => { guide(); setFollow(true); Native.drive(true); if (driving) showRoute(); });
+  on('nav', () => Native.openMaps(`dir/?api=1&destination=${route.to.lat},${route.to.lon}&travelmode=${PROFILES[data.profile][1]}`));
+}
+
+function showEta() {
+  if (!route || !$('eta')) return;
+  const o = route.options[route.index];
+  const left = route.left || (o && { seconds: o.duration, meters: o.distance });
+  $('eta').innerHTML = route.loading && !left ? 'Calculando…' : left
+    ? `${time(left.seconds)} <small>${km(left.meters)}</small>` : 'Sin ruta';
+  $('etato').innerHTML = (left ? `Llegas a las ${clock(left.seconds)} a ${esc(route.to.name)}` : esc(route.to.name))
+    + (o && o.tolls ? ` ${o.tolls.length ? '<span class="badge toll">€ Con peaje</span>' : '<span class="badge free"><s>€</s> Sin peaje</span>'}` : '');
+}
+
+/** Distancia en metros de un punto a una línea. Vale para distancias cortas. */
+function toLine(lon, lat, line) {
+  const kx = 111320 * Math.cos(lat * Math.PI / 180), ky = 110540;
+  let best = Infinity;
+  for (let i = 1; i < line.length; i++) {
+    const ax = (line[i - 1][0] - lon) * kx, ay = (line[i - 1][1] - lat) * ky;
+    const dx = (line[i][0] - lon) * kx - ax, dy = (line[i][1] - lat) * ky - ay;
+    const len = dx * dx + dy * dy;
+    const t = len ? Math.max(0, Math.min(1, -(ax * dx + ay * dy) / len)) : 0;
+    best = Math.min(best, Math.hypot(ax + t * dx, ay + t * dy));
+  }
+  return best;
+}
+
+function radarsOn(line) {
+  let w = 180, s = 90, e = -180, n = -90;
+  for (const [x, y] of line) { w = Math.min(w, x); e = Math.max(e, x); s = Math.min(s, y); n = Math.max(n, y); }
+  return radars.filter(r => r.lon > w - .001 && r.lon < e + .001 && r.lat > s - .001 && r.lat < n + .001
+    && toLine(r.lon, r.lat, line) < 30).length;
+}
+
+// ---- Radares ----
+
+function loadRadars() {
+  radars = Native.radars().split('\n').filter(Boolean).map(l => {
+    const f = l.split('\t');
+    return { section: f[1] === '1', lat: +f[2], lon: +f[3], endLat: +f[4], endLon: +f[5], limit: +f[6], road: f[7] };
+  });
+  drawRadars();
+}
+
+function drawRadars() {
+  const source = map.getSource('radars');
+  if (!source) return;
+  const features = [];
+  radars.forEach((r, i) => {
+    const add = (lon, lat) => features.push({
+      type: 'Feature', properties: { i, text: r.limit ? String(r.limit) : r.section ? 'T' : '' },
+      geometry: { type: 'Point', coordinates: [lon, lat] },
+    });
+    add(r.lon, r.lat);
+    if (r.section) add(r.endLon, r.endLat);
+  });
+  source.setData({ type: 'FeatureCollection', features });
+}
+
+function showRadar(r) {
+  const length = r.section ? `Unos ${km(meters([r.lon, r.lat], [r.endLon, r.endLat]))} de tramo` : '';
+  openSheet('radar', head(r.section ? 'Radar de tramo' : 'Radar fijo',
+    [r.road, r.limit ? `Límite: ${r.limit} km/h` : 'Límite no disponible', length].filter(Boolean).join('. ')));
+}
+
+// ---- Posición y conducción ----
+
+const meMarker = new maplibregl.Marker({ className: 'mebox', element: element('me'), rotationAlignment: 'map' });
+
+/** Lejos se aleja y cerca del cruce se acerca, solo. */
+function autoZoom() {
+  if (myZoom) return myZoom;
+  const next = route && route.guiding && route.toStep;
+  const fast = me.speed > 22, base = IN_CAR ? (fast ? 14.9 : me.speed > 13 ? 15.7 : 16.4) : fast ? 15.4 : 16.9;
+  return next && next < (fast ? 700 : 220) ? Math.max(base, IN_CAR ? 16.6 : 17) : base;
+}
+
+let hoof = 0;
+function turnMe() {
+  const coach = isOeste() && data.arrow === 'coach';
+  meMarker.setRotation(coach ? 0 : facing() || 0);
+  if (!coach) return;
+  const el = meMarker.getElement().querySelector('.coach');
+  if (!el) return;
+  const h = ((Math.round(((facing() || 0) - map.getBearing()) / 15) % 24) + 24) % 24;
+  el.style.backgroundPosition = `${(h % 12) * 100 / 11}% ${(hoof * 2 + Math.floor(h / 12)) * 100 / 7}%`;
+}
+map.on('rotate', turnMe);
+setInterval(() => {
+  if (document.hidden || !me || !(me.speed > 1) || !isOeste() || data.arrow !== 'coach') return;
+  hoof = (hoof + 1) % 4;
+  turnMe();
+}, 140);
+
+function drawArrow() {
+  const el = meMarker.getElement().firstChild;
+  el.classList.toggle('me', !isOeste());
+  el.classList.toggle('arrow', isOeste());
+  el.classList.toggle('coachbox', isOeste() && data.arrow === 'coach');
+  // El carruaje ya está dibujado desde 24 ángulos: no se gira la imagen, se cambia.
+  meMarker.setRotationAlignment(isOeste() && data.arrow === 'coach' ? 'viewport' : 'map');
+  turnMe();
+  el.innerHTML = isOeste() ? ARROWS[data.arrow] : '';
+}
+
+function redress() {
+  dress();
+  drawArrow();
+  map.setStyle(styleNow(), { diff: false });
+}
+
+function setFollow(value) {
+  follow = value;
+  $('locate').classList.toggle('on', value);
+  if (value && me) moveToMe();
+}
+
+let roadMid = 0;
+function moveToMe(at = [me.lon, me.lat]) {
+  if (touching) return; // No se le quita el mapa de los dedos a nadie.
+  const heading = facing();
+  const turn = driving && heading !== null && heading !== undefined && me.speed > 1.5;
+  const h = map.getContainer().clientHeight;
+  // El carro va en la parte baja del hueco que dejan libre los paneles.
+  if (IN_CAR) {
+    const left = driving ? Math.max(area[0], $('hud').getBoundingClientRect().right) : area[0];
+    map.easeTo({
+      center: at, zoom: autoZoom(), duration: 1000, easing: t => t, ...(turn ? { bearing: heading } : {}), pitch: myPitch,
+      offset: [(roadMid = (left + area[2]) / 2) - map.getContainer().clientWidth / 2, area[1] + (area[3] - area[1]) * .72 - h / 2],
+    });
+    document.documentElement.style.setProperty('--mid', `${roadMid}px`);
+    return;
+  }
+  const top = driving ? $('hud').getBoundingClientRect().bottom : 0, bottom = h - ($('sheet').hidden ? 0 : $('sheet').offsetHeight);
+  map.easeTo({
+    center: at, zoom: driving ? autoZoom() : Math.max(map.getZoom(), 15), duration: 1000, easing: t => t,
+    ...(turn ? { bearing: heading } : {}),
+    pitch: driving ? myPitch : map.getPitch(),
+    offset: [0, driving ? top + (bottom - top) * .7 - h / 2 : 0],
+  });
+}
+
+on('locate', () => {
+  Native.locate();
+  if (!me) toast('Buscando tu ubicación…');
+  if (driving) myZoom = null;
+  else if (follow && map.getBearing()) map.easeTo({ bearing: 0 });
+  setFollow(true);
+});
+on('saved', showSaved);
+on('menu', showMenu);
+on('drive', () => Native.drive(!driving));
+on('tilt', () => {
+  const flat = map.getPitch() < 12;
+  if (driving) myPitch = flat ? 55 : 0;
+  map.easeTo({ pitch: flat ? 60 : 0, duration: 600 });
+});
+
+/** En el coche, si te pones a mirar el mapa, vuelve solo a tu sitio. */
+let backTimer;
+function comeBack() {
+  clearTimeout(backTimer);
+  backTimer = setTimeout(() => { myZoom = null; setFollow(true); }, 15000);
+}
+
+let lastReroute = 0, lastFix = 0, drove = false;
+let lastBearing = null;
+let area = [0, 0, innerWidth, innerHeight];
+const app = window.app = {
+  onLocation(lat, lon, accuracy, bearing, speed) {
+    const first = !me;
+    me = { lat, lon, bearing, speed };
+    lastFix = Date.now();
+    if (bearing === null && !first) me.bearing = lastBearing; // Parado se conserva el último rumbo.
+    else lastBearing = bearing;
+    if (driving && speed > 5) drove = true;
+    if (first) {
+      meMarker.setLngLat([lon, lat]).addTo(map);
+      if (!data.view) setFollow(true);
+    }
+    meMarker.getElement().firstChild.classList.toggle('dir', bearing !== null && speed > 1);
+    const at = slideTo(lon, lat);
+    turnMe();
+    if (follow) moveToMe(at);
+    const kmh = Math.round(speed * 3.6);
+    $('kmh').textContent = kmh;
+    if (driving) {
+      const limit = byCar && Limits.update(lat, lon, bearing, speed, accuracy, get);
+      $('limit').hidden = !limit;
+      $('limitkmh').textContent = limit || '';
+      $('speed').classList.toggle('over', limit > 0 && kmh > limit);
+    }
+  },
+
+  onDrive(s) {
+    const changed = driving !== s.on;
+    driving = s.on;
+    $('hud').hidden = $('dash').hidden = !driving;
+    document.documentElement.classList.toggle('driving', driving);
+    $('top').hidden = $('chips').hidden = driving;
+    byCar = s.car !== false;
+    carScreen = Boolean(s.screen);
+    $('drive').classList.toggle('on', driving);
+    if (changed) {
+      lighten();
+      drawPlaces();
+      if (driving) { setFollow(true); drove = false; }
+      else {
+        map.easeTo({ bearing: 0, pitch: 0 });
+        hideTurn();
+        if (route) route.guiding = false;
+        if (drove && byCar && me) park(); // Al terminar de conducir, recuerda dónde lo dejas.
+      }
+      myZoom = null;
+      if (route && sheetKind === 'route') { drawRoute(); showRoute(); }
+      else if (driving) { closeSheet(); showDriving(); }
+      else if (sheetKind === 'drive') closeSheet();
+    }
+    if (!driving) return;
+    // Con otra app delante, la posición solo llega por aquí.
+    if (s.lat && Date.now() - lastFix > 2500) app.onLocation(s.lat, s.lon, s.accuracy, s.bearing, s.speed);
+    if (s.nav && route && route.guiding) {
+      if (s.nav.arrived) {
+        toast('Has llegado a tu destino.');
+        closeSheet();
+      } else {
+        const step = route.steps[Math.min(s.nav.step, route.steps.length - 1)];
+        route.toStep = s.nav.toStep;
+        route.raw = s.nav.seconds;
+        route.left = { seconds: s.nav.seconds * (route.factor || 1), meters: s.nav.left };
+        checkTraffic();
+        $('turn').hidden = false;
+        showTurn(s.nav);
+        showEta();
+        if (s.nav.off && leads() && !route.loading && Date.now() - lastReroute > 12000) {
+          lastReroute = Date.now();
+          loadRoute(false);
+        }
+      }
+    }
+    const n = s.next, t = s.section;
+    $('alert').hidden = !byCar || (!n && !t);
+    $('alert').classList.toggle('near', Boolean(n && n.distance < 600));
+    if (n || t) {
+      $('alert').innerHTML = (n ? (isOeste() ? CAMERA_SVG : '<svg class="cam"><use href="#i-radar"/></svg>') : '') + '<div>'
+        + (n ? `<b>${km(n.distance)}</b><span>${n.section ? 'Radar de tramo' : 'Radar'}</span>`
+          : `<b>Media ${t.average}</b><span>Tramo${t.limit ? `, límite ${t.limit}` : ''}. Quedan ${km(t.left)}</span>`)
+        + '</div>' + (n && n.limit ? `<span class="sign">${n.limit}</span>` : '');
+    }
+  },
+
+  onRadars(ok, asked) {
+    if (ok) loadRadars();
+    if (!asked) return;
+    if (sheetKind === 'menu') showMenu();
+    toast(ok ? `Lista de radares actualizada: ${radars.length.toLocaleString('es')}`
+      : 'No se ha podido actualizar la lista de radares.');
+  },
+
+  onGet(id, body) {
+    const done = waiting.get(id);
+    waiting.delete(id);
+    if (done) done(body);
+  },
+
+  onTheme() {
+    if (isDark() !== document.documentElement.classList.contains('dark')) redress();
+  },
+
+  message: toast,
+
+  // Elegir ruta desde los botones de Android Auto.
+  show(i) { if (route && route.options[i]) choose(i); },
+  pick(i) {
+    if (!route || !route.options[i]) return;
+    route.index = i;
+    drawRoute();
+    guide();
+    Native.drive(true);
+    setFollow(true);
+    showRoute();
+  },
+  cancel() { if (route && !route.guiding) { closeSheet(); setFollow(true); } },
+  tolls(avoid) {
+    data.noTolls = avoid;
+    save();
+    if (!route) return;
+    route.guiding = false;
+    route.auto = true;
+    route.options = [];
+    drawRoute();
+    loadRoute(false);
+  },
+
+  /** La otra pantalla ha puesto o quitado una ruta. */
+  onRoute(r) {
+    if (!r) {
+      if (route && route.guiding) { route.guiding = false; closeSheet(); hideTurn(); }
+      return;
+    }
+    if (route && route.id === r.id) return;
+    if (sheetKind) closeSheet();
+    const option = { ...r.option, geometry: { type: 'LineString', coordinates: r.line } };
+    route = { to: r.to, options: [option], index: 0, guiding: true, steps: r.steps, id: r.id, factor: 1, checked: Date.now(), left: { seconds: option.duration, meters: option.distance } };
+    drawRoute();
+    setFollow(true);
+    showRoute();
+  },
+
+  /** Al volver a la app del móvil, por si el coche ha apuntado dónde se aparcó. */
+  refresh() {
+    if (IN_CAR) return;
+    const now = JSON.parse(Native.load());
+    data.car = now.car || null;
+    data.noTolls = now.noTolls;
+    drawPlaces();
+  },
+
+  // ---- Solo en el coche ----
+  onArea(l, t, r, b) {
+    area = [l, t, r, b];
+    const s = document.documentElement.style;
+    // Arriba solo hay botones a la derecha: el cartel va pegado a la esquina.
+    s.setProperty('--vl', `${l > 40 ? l : 0}px`);
+    s.setProperty('--vr', `${innerWidth - r}px`);
+    s.setProperty('--vb', `${innerHeight - b > 40 ? innerHeight - b : 0}px`);
+    s.setProperty('--mid', `${(l + r) / 2}px`);
+    if (follow && me) moveToMe();
+  },
+  pan(x, y) { setFollow(false); map.panBy([x, y], { duration: 0 }); comeBack(); },
+  zoom(by) {
+    myZoom = Math.max(4, Math.min(19, map.getZoom() + by));
+    if (follow && me) moveToMe();
+    else { map.easeTo({ zoom: myZoom, duration: Math.abs(by) === 1 ? 300 : 0 }); comeBack(); }
+  },
+  center() { myZoom = null; setFollow(true); },
+  tap(x, y) {
+    const button = document.elementFromPoint(x, y)?.closest('button');
+    if (button) button.click();
+  },
+  goTo(p) {
+    if (!me) return toast('Buscando tu ubicación. Prueba otra vez en unos segundos.');
+    if (route) closeSheet();
+    startRoute(p);
+    route.auto = true;
+  },
+
+  onVoices(list) {
+    speakers = list;
+    if (!list.length || sheetKind !== 'menu') return;
+    const top = $('sheet').scrollTop;
+    showMenu();
+    $('sheet').scrollTop = top;
+  },
+
+  onUpdate(u, asked) {
+    if ($('update')) $('update').textContent = 'Buscar novedades';
+    // Conduciendo no se molesta: lo bajado se pone solo la próxima vez que se abra.
+    if (u.state === 'ready' && !driving) offer(u.notes || 'Hay novedades en el mapa', 'Ponerlas', () => Native.reload(), 30);
+    else if (u.state === 'apk' && !driving) offer('Hay una versión nueva de la app. Instálala con UnknownAuto.', 'Ver', () => Native.openRelease(), 20);
+    else if (asked) toast(u.state === 'none' ? 'Ya lo tienes todo al día.' : u.state === 'error' ? 'No se ha podido comprobar. Revisa la conexión.' : 'Se pondrá la próxima vez que abras la app.');
+  },
+
+  /** Botón de atrás de Android: true si había algo que cerrar. */
+  back() {
+    if (!$('results').hidden) { closeResults(); return true; }
+    if (sheetKind) { closeSheet(); return true; }
+    return false;
+  },
+};
+
+drawChips();
+drawPlaces();
+drawArrow();
+setTimeout(loadRadars); // Primero, que se vea el mapa.
+if (IN_CAR) { setFollow(true); $('credit').classList.add('gone'); } else Native.refreshRadars(false);
+if (!IN_CAR) {
+  if (data.voicePack !== voicePack()) save();
+  setTimeout(() => Native.update(false), 4000);
+}
+Native.started(); // Sin esto dos veces seguidas, la app descarta la última actualización.
