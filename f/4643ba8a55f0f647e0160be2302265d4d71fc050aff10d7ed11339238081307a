@@ -1,0 +1,187 @@
+'use strict';
+/* Tráfico en directo con la clave gratuita de TomTom de cada uno. Con tope diario propio, por debajo del suyo. */
+const Traffic = (() => {
+  const API = 'https://api.tomtom.com/maps/orbis';
+  const MAX_TILES = 22000, MAX_CALLS = 1200; // Gratis al día: 50.000 y 2.500, a repartir entre el móvil y el coche.
+  const COLORS = {
+    normal: { ok: '#2f9e5b', slow: '#f29a1f', jam: '#d3251e', worst: '#7d0f16', closed: '#222', line: ['#f5a623', '#e0301e', '#7a0c14'] },
+    costa: { ok: '#3fbf9a', slow: '#ffb84d', jam: '#ff5a5f', worst: '#a3123f', closed: '#1a1733', line: ['#ffb23e', '#ff4d6d', '#8c0f45'] },
+    cromo: { ok: '#2fc7a0', slow: '#ff9d2e', jam: '#ff3348', worst: '#ff2bd0', closed: '#08060f', line: ['#ff8a1c', '#ff2036', '#ff1fc6'], edge: '#fff' },
+    oeste: { ok: '#6f8a45', slow: '#d9901c', jam: '#8a1a3c', worst: '#4a0a22', closed: '#1c120a', line: ['#e8a317', '#5c0f2e', '#22060f'] },
+  };
+  const NAMES = {
+    accident: 'Accidente', fog: 'Niebla', dangerousConditions: 'Peligro en la vía', rain: 'Lluvia fuerte', ice: 'Hielo', jam: 'Atasco',
+    laneClosed: 'Carril cortado', roadClosed: 'Carretera cortada', roadWorks: 'Obras', wind: 'Viento fuerte', flooding: 'Inundación',
+    brokenDownVehicle: 'Vehículo averiado',
+  };
+  let key = Native.key();
+  let incidents = [];
+  let seen = null;
+  let loading = false;
+
+  const today = () => new Date().toDateString();
+  function spend(kind) {
+    if (!data.usage || data.usage.day !== today()) data.usage = { day: today(), tiles: 0, calls: 0 };
+    if (data.usage[kind] >= (kind === 'tiles' ? MAX_TILES : MAX_CALLS)) return false;
+    data.usage[kind]++;
+    return true;
+  }
+  const ask = path => (key && spend('calls') ? get(`${API}/${path}&key=${encodeURIComponent(key)}`) : Promise.reject(new Error('tope')));
+
+  maplibregl.addProtocol('trafico', async (params, abort) => {
+    if (!key || !spend('tiles')) return { data: new ArrayBuffer(0) };
+    const r = await fetch(`${params.url.replace('trafico:', 'https:')}&key=${encodeURIComponent(key)}`, { signal: abort.signal });
+    return { data: r.ok ? await r.arrayBuffer() : new ArrayBuffer(0) };
+  });
+
+  const on = () => Boolean(key) && data.traffic !== false;
+
+  /** Capas del mapa. Se vuelve a llamar cada vez que cambia el estilo. */
+  function dress(map, theme) {
+    if (!on()) return;
+    const c = COLORS[theme];
+    const label = map.getStyle().layers.find(l => l.type === 'symbol');
+    const speed = ['coalesce', ['get', 'relative_speed'], 1];
+    const main = ['match', ['get', 'road_category'], ['motorway', 'trunk', 'primary', 'secondary', 'motorway_link', 'trunk_link'], true, false];
+    map.addSource('flow', { type: 'vector', tiles: [`trafico://api.tomtom.com/maps/orbis/traffic/flow/vector/tile/{z}/{x}/{y}?apiVersion=2`], minzoom: 6, maxzoom: 16, attribution: '© TomTom' });
+    const layer = (id, filter, minzoom, maxzoom) => ({
+      id, type: 'line', source: 'flow', 'source-layer': 'Traffic flow', filter, minzoom, maxzoom,
+      layout: { 'line-cap': 'round', 'line-join': 'round' },
+      paint: {
+        'line-color': ['case', ['==', ['get', 'road_closure'], true], c.closed, ['step', speed, c.worst, .25, c.jam, .55, c.slow, .8, c.ok]],
+        'line-width': ['interpolate', ['linear'], ['zoom'], 7, 1.2, 12, 2.2, 17, 5],
+        'line-offset': ['interpolate', ['linear'], ['zoom'], 11, 0, 14, 2, 18, 8],
+        'line-opacity': ['step', speed, 1, .8, .7],
+      },
+    });
+    map.addLayer(layer('flow-main', main, 6, 13), label && label.id);
+    map.addLayer(layer('flow', ['!', ['match', ['get', 'road_category'], ['service', 'track'], true, false]], 13, 24), label && label.id);
+    for (const [id, fill, draw] of [
+      ['inc-warn', '#f2b01e', x => { x.moveTo(32, 20); x.lineTo(32, 40); x.moveTo(32, 49); x.lineTo(32, 50); }],
+      ['inc-work', '#f07f1c', x => { x.moveTo(20, 50); x.lineTo(34, 30); x.lineTo(44, 50); x.moveTo(28, 26); x.lineTo(44, 36); }],
+      ['inc-closed', '#c9211b', x => { x.moveTo(20, 36); x.lineTo(44, 36); }],
+    ]) {
+      const canvas = document.createElement('canvas');
+      canvas.width = canvas.height = 64;
+      const x = canvas.getContext('2d');
+      x.lineJoin = x.lineCap = 'round';
+      x.fillStyle = fill; x.strokeStyle = '#fff'; x.lineWidth = 5;
+      x.beginPath();
+      if (id === 'inc-closed') x.arc(32, 36, 25, 0, 7);
+      else { x.moveTo(32, 6); x.lineTo(61, 58); x.lineTo(3, 58); x.closePath(); }
+      x.fill(); x.stroke();
+      x.strokeStyle = id === 'inc-closed' ? '#fff' : '#1c1408'; x.lineWidth = 7;
+      x.beginPath(); draw(x); x.stroke();
+      if (!map.hasImage(id)) map.addImage(id, x.getImageData(0, 0, 64, 64), { pixelRatio: 2.2 });
+    }
+    map.addSource('incidents', { type: 'geojson', data: { type: 'FeatureCollection', features: [] } });
+    map.addLayer({
+      id: 'incidents', type: 'symbol', source: 'incidents', minzoom: 9,
+      // Los cortes de calles sueltas solo se ven de cerca, y si no caben todos se quedan los más graves.
+      filter: ['any', ['!=', ['get', 'order'], 2], ['get', 'big'], ['>=', ['zoom'], 13]],
+      layout: { 'icon-image': ['get', 'icon'], 'icon-padding': 6, 'symbol-sort-key': ['-', 0, ['get', 'order']] },
+    });
+    draw();
+    look(map);
+  }
+
+  function draw() {
+    const source = map.getSource('incidents');
+    if (!source) return;
+    source.setData({
+      type: 'FeatureCollection',
+      features: incidents.map((x, i) => ({
+        type: 'Feature', geometry: { type: 'Point', coordinates: x.at },
+        properties: { i, big: x.roads.length > 0, order: x.kind === 'roadClosed' ? 2 : 1, icon: x.kind === 'roadClosed' ? 'inc-closed' : /Works|laneClosed/.test(x.kind) ? 'inc-work' : 'inc-warn' },
+      })),
+    });
+  }
+
+  /** Incidencias de lo que se ve, si hace falta pedirlas. */
+  function look(map, at) {
+    if (!on() || loading || (!at && (document.hidden || map.getZoom() < 9))) return;
+    // Con la pantalla apagada el mapa no se mueve: se mira alrededor del coche.
+    const b = at ? new maplibregl.LngLatBounds([at[0] - .02, at[1] - .02], [at[0] + .02, at[1] + .02]) : map.getBounds(), w = b.getEast() - b.getWest(), h = b.getNorth() - b.getSouth();
+    if (w * h > .9) return; // TomTom no admite zonas enormes.
+    const inside = seen && b.getWest() > seen.w && b.getEast() < seen.e && b.getSouth() > seen.s && b.getNorth() < seen.n;
+    if (inside && Date.now() - seen.t < 90000) return;
+    // Unos 13 km de margen: en autovía dura de sobra y no hay que volver a pedirlas a cada kilómetro.
+    let mx = Math.max(.14, w * .2), my = Math.max(.12, h * .2);
+    if ((w + 2 * mx) * (h + 2 * my) > 1) mx = my = 0;
+    const box = { w: b.getWest() - mx, e: b.getEast() + mx, s: b.getSouth() - my, n: b.getNorth() + my, t: Date.now() };
+    loading = true;
+    ask(`traffic/incidents/details?apiVersion=2&timeValidity=present&bbox=${[box.w, box.s, box.e, box.n].map(v => v.toFixed(5)).join(',')}`)
+      .then(json => {
+        seen = box;
+        nearOf = null;
+        incidents = (json.incidents || []).filter(x => x.geometry && x.geometry.coordinates.length).map(x => {
+          const p = x.properties, g = x.geometry;
+          return {
+            kind: p.iconCategory, delay: p.delayInSeconds || 0, from: p.from, to: p.to, roads: p.roadNumbers || [],
+            text: (p.events || []).map(e => e.description).filter(Boolean).join('. '), size: p.magnitudeOfDelay,
+            at: g.type === 'Point' ? g.coordinates : g.coordinates[0], end: g.type === 'Point' ? g.coordinates : g.coordinates[g.coordinates.length - 1],
+          };
+        }).filter(x => x.kind !== 'jam' || x.delay >= 120 || x.size === 'major');
+        draw();
+      }).catch(() => { seen = { ...box, t: Date.now() - 30000 }; }).then(() => { loading = false; });
+  }
+
+  /** Incidencias que pillan de paso y en nuestro sentido, con los metros de ruta en los que están. */
+  let nearOf = null, near = [];
+  function along(trail) {
+    if (nearOf === trail) return near;
+    nearOf = trail;
+    near = [];
+    if (!on()) return near;
+    for (const x of incidents) {
+      const p = trail.project(...x.at);
+      if (p.off > 35) continue;
+      const q = trail.project(...x.end), point = x.at[0] === x.end[0] && x.at[1] === x.end[1];
+      if (!point && (q.off > 60 || q.d < p.d)) continue; // Se aparta de la ruta o es del otro sentido.
+      near.push({ kind: x.kind, name: NAMES[x.kind] || 'Incidencia', delay: x.delay, at: x.at, a: p.d, b: Math.max(q.d, p.d) });
+    }
+    return near;
+  }
+
+  /** Tráfico e incidencias de alrededor: se quitan cuando hay ruta. */
+  function around(map, show) {
+    for (const id of ['flow', 'flow-main', 'incidents']) if (map.getLayer(id)) map.setLayoutProperty(id, 'visibility', show ? 'visible' : 'none');
+  }
+
+  function describe(i) {
+    const x = incidents[i];
+    return {
+      title: NAMES[x.kind] || 'Incidencia',
+      lines: [x.roads.join(', '), x.delay >= 60 ? `Retraso de ${time(x.delay)}` : '', x.from && x.to ? `De ${x.from} a ${x.to}` : x.from || '',
+        x.text && x.text !== NAMES[x.kind] ? x.text : ''].filter(Boolean),
+    };
+  }
+
+  /** Rutas en coche contando el tráfico de ahora mismo. */
+  function routes(from, to, heading, avoidTolls) {
+    const path = extra => `routing/calculateRoute/${from.lat.toFixed(6)},${from.lon.toFixed(6)}:${to.lat.toFixed(6)},${to.lon.toFixed(6)}/json`
+      + `?apiVersion=2&traffic=live&maxAlternatives=4&sectionType=traffic&sectionType=toll${extra}${avoidTolls ? '&avoid=tollRoads' : ''}${heading === null ? '' : `&vehicleHeading=${Math.round(heading) % 360}`}`;
+    // Los límites de velocidad vienen en la misma consulta. Si algún día no los admite, se pide sin ellos.
+    return ask(path('&sectionType=speedLimit')).catch(e => { if (e.status === 400) return ask(path('')); throw e; })
+      .then(json => json.routes.map(r => {
+        const line = [].concat(...r.legs.map(l => l.points.map(p => [p.longitude, p.latitude])));
+        return {
+          line, seconds: r.summary.travelTimeInSeconds, meters: r.summary.lengthInMeters, delay: r.summary.trafficDelayInSeconds || 0,
+          tolls: (r.sections || []).filter(s => s.sectionType === 'TOLL').map(s => line[s.startPointIndex]),
+          limits: (r.sections || []).filter(s => s.sectionType === 'SPEED_LIMIT' && s.maxSpeedLimitInKmh > 0)
+            .map(s => [line[s.startPointIndex], line[s.endPointIndex], s.maxSpeedLimitInKmh]),
+          jams: (r.sections || []).filter(s => s.sectionType === 'TRAFFIC' && (s.magnitudeOfDelay > 0 || s.simpleCategory === 'JAM'))
+            .map(s => ({ size: s.magnitudeOfDelay || 1, delay: s.delayInSeconds || 0, line: line.slice(s.startPointIndex, s.endPointIndex + 1) })).filter(s => s.line.length > 1),
+        };
+      }));
+  }
+
+  function setKey(value) {
+    key = value.trim();
+    Native.setKey(key);
+    seen = null;
+    incidents = [];
+  }
+
+  return { on, dress, look, along, around, describe, routes, setKey, hasKey: () => Boolean(key), colors: t => COLORS[t] };
+})();
