@@ -1,0 +1,73 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<title>Mi Mapa</title>
+<link rel="stylesheet" href="maplibre-gl.css">
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<div id="map"></div>
+<div id="credit">© OpenStreetMap, OpenMapTiles, OpenFreeMap, Mapterhorn, TomTom</div>
+
+<div id="top">
+  <form id="searchbar" role="search">
+    <input id="q" type="text" enterkeyhint="search" autocomplete="off" placeholder="Buscar calle, sitio o ciudad" aria-label="Buscar">
+    <button type="button" id="clear" aria-label="Borrar búsqueda" hidden><svg><use href="#i-x"/></svg></button>
+    <button type="button" id="menu" aria-label="Ajustes"><svg><use href="#i-menu"/></svg></button>
+  </form>
+  <div id="results" hidden></div>
+</div>
+
+<div id="chips"></div>
+
+<div id="hud" hidden>
+  <div id="turn" hidden>
+    <div id="turnhead"><svg viewBox="0 0 24 24" id="turnicon"></svg><b id="turndist"></b><div id="turnon" class="line"></div></div>
+    <div id="turntext" class="line"></div>
+    <div id="turnfoot" hidden><div id="lanes" hidden></div><div id="then" hidden></div></div>
+  </div>
+  <div id="alert" hidden></div>
+</div>
+
+<div id="road" hidden></div>
+
+<div id="dash" hidden>
+  <div id="speed"><b id="kmh">0</b><span>km/h</span></div>
+  <div id="limit" hidden><span class="sign" id="limitkmh"></span></div>
+</div>
+
+<div id="tools">
+  <button id="saved" aria-label="Mis sitios"><svg><use href="#i-star"/></svg></button>
+  <button id="tilt" aria-label="Vista en relieve"><svg><use href="#i-tilt"/></svg></button>
+  <button id="locate" aria-label="Mi ubicación"><svg><use href="#i-locate"/></svg></button>
+</div>
+
+<section id="sheet" hidden aria-live="polite"></section>
+<div id="faster" role="status" hidden></div>
+<div id="toast" role="status" hidden></div>
+
+<svg width="0" height="0" style="position:absolute" aria-hidden="true">
+  <symbol id="i-x" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></symbol>
+  <symbol id="i-menu" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></symbol>
+  <symbol id="i-star" viewBox="0 0 24 24"><path d="M12 3.5l2.6 5.4 5.9.8-4.3 4.1 1 5.9-5.2-2.8-5.2 2.8 1-5.9L3.500 9.700l5.900-.8z"/></symbol>
+  <symbol id="i-radar" viewBox="0 0 24 24"><path d="M3 8h11v8H3zM14 11l6-3v8l-6-3M8 16v5M5 21h6"/></symbol>
+  <symbol id="i-tilt" viewBox="0 0 24 24"><path d="M12 3.500l7.500 4.200v8.600L12 20.500l-7.500-4.200V7.700zM4.500 7.700L12 12l7.500-4.300M12 12v8.500"/></symbol>
+  <symbol id="i-locate" viewBox="0 0 24 24"><circle cx="12" cy="12" r="6"/><path d="M12 2v4M12 18v4M2 12h4M18 12h4"/></symbol>
+</svg>
+
+<script src="maplibre-gl.js"></script>
+<script src="maplibre-contour.js"></script>
+<script src="cozy.js"></script>
+<script src="trail.js"></script>
+<script src="oeste.js"></script>
+<script src="costa.js"></script>
+<script src="cromo.js"></script>
+<script src="signs.js"></script>
+<script src="limits.js"></script>
+<script src="traffic.js"></script>
+<script src="app.js"></script>
+<script src="car.js"></script>
+</body>
+</html>
