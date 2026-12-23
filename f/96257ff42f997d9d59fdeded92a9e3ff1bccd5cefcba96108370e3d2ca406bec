@@ -1,0 +1,88 @@
+'use strict';
+/* Límite de velocidad de la vía por la que vas, según OpenStreetMap. Se usa cuando la ruta de TomTom no lo trae. */
+const Limits = (() => {
+  const ALL = 'motorway|trunk|primary|secondary|tertiary|unclassified|residential|living_street|service';
+  const MAIN = 'motorway|trunk|primary|secondary|tertiary';
+  let area = null;     // {lat, lon, radius, ways}
+  let loading = false;
+  let retryAt = 0;
+  let currentWay = null;
+  let candidate = null;
+
+  const kmh = v => {
+    const m = /^(\d+)(\s*mph)?$/.exec((v || '').trim());
+    return m ? Math.round(m[2] ? m[1] * 1.609 : +m[1]) : 0;
+  };
+  const rad = Math.PI / 180;
+  const apart = (a, b) => { const d = Math.abs(a - b) % 360; return d > 180 ? 360 - d : d; };
+
+  function query(lat, lon, radius, classes) {
+    return 'https://overpass-api.de/api/interpreter?data=' + encodeURIComponent(
+      `[out:json][timeout:20];way(around:${radius},${lat.toFixed(5)},${lon.toFixed(5)})[highway~"^(${classes})(_link)?$"];out tags geom qt;`);
+  }
+
+  function parse(json) {
+    return json.elements.filter(w => w.geometry).map(w => {
+      const t = w.tags || {};
+      const oneway = t.oneway === '-1' ? -1 : t.oneway === 'yes' || t.highway === 'motorway' || t.junction === 'roundabout' ? 1 : 0;
+      return {
+        id: w.id, line: w.geometry, oneway,
+        forward: kmh(t['maxspeed:forward']) || kmh(t.maxspeed) || (t.highway === 'living_street' ? 20 : 0),
+        backward: kmh(t['maxspeed:backward']) || kmh(t.maxspeed) || (t.highway === 'living_street' ? 20 : 0),
+      };
+    });
+  }
+
+  /** Vía más probable: cerca y en la misma dirección. Se prefiere seguir en la que ya estabas. */
+  function match(ways, lat, lon, bearing, accuracy, previous) {
+    const kx = 111320 * Math.cos(lat * rad), ky = 110540;
+    const reach = 18 + Math.min(accuracy || 0, 30) / 2;
+    let best = null;
+    for (const w of ways) {
+      for (let i = 1; i < w.line.length; i++) {
+        const a = w.line[i - 1], b = w.line[i];
+        const ax = (a.lon - lon) * kx, ay = (a.lat - lat) * ky, bx = (b.lon - lon) * kx, by = (b.lat - lat) * ky;
+        if (Math.min(ax, bx) > reach || Math.max(ax, bx) < -reach || Math.min(ay, by) > reach || Math.max(ay, by) < -reach) continue;
+        const dx = bx - ax, dy = by - ay, len = dx * dx + dy * dy;
+        const t = len ? Math.max(0, Math.min(1, -(ax * dx + ay * dy) / len)) : 0;
+        const dist = Math.hypot(ax + t * dx, ay + t * dy);
+        if (dist > reach) continue;
+        const along = apart(Math.atan2(dx, dy) / rad, bearing);
+        const backward = along > 90;
+        const off = backward ? 180 - along : along;
+        if (off > 45 || (w.oneway === 1 && backward) || (w.oneway === -1 && !backward)) continue;
+        const cost = dist + off / 3 - (w.id === previous ? 6 : 0);
+        if (!best || cost < best.cost) best = { cost, id: w.id, limit: backward ? w.backward : w.forward };
+      }
+    }
+    return best;
+  }
+
+  /** Devuelve el límite en km/h, o 0 si no se sabe. fetchJson descarga una dirección. */
+  function update(lat, lon, bearing, speed, accuracy, fetchJson) {
+    const gone = area ? Math.hypot((lon - area.lon) * 111320 * Math.cos(lat * rad), (lat - area.lat) * 110540) : Infinity;
+    if (!loading && Date.now() > retryAt && (!area || gone > area.radius * .55)) {
+      const fast = speed > 22;
+      const radius = fast ? 5000 : 1000;
+      // Se centra un poco por delante para que dure más.
+      const ahead = bearing === null ? 0 : radius * .4;
+      const cLat = lat + ahead * Math.cos((bearing || 0) * rad) / 110540;
+      const cLon = lon + ahead * Math.sin((bearing || 0) * rad) / (111320 * Math.cos(lat * rad));
+      loading = true;
+      fetchJson(query(cLat, cLon, radius, fast ? MAIN : ALL)).then(json => {
+        area = { lat: cLat, lon: cLon, radius, ways: parse(json) };
+      }).catch(() => { retryAt = Date.now() + 15000; }).then(() => { loading = false; });
+    }
+    if (!area || gone > area.radius) { currentWay = null; return 0; }
+    if (bearing === null || speed < 1.5) return currentWay ? currentWay.limit : 0;
+    const m = match(area.ways, lat, lon, bearing, accuracy, currentWay && currentWay.id);
+    // Hace falta confirmarlo dos veces, para no saltar a la calle de al lado en un cruce.
+    if (!m) { if (candidate === null) currentWay = null; candidate = null; }
+    else if (!currentWay || m.id === currentWay.id || candidate === m.id) { currentWay = m; candidate = m.id; }
+    else candidate = m.id;
+    return currentWay ? currentWay.limit : 0;
+  }
+
+  return { update, match, parse };
+})();
+if (typeof module !== 'undefined') module.exports = Limits;
